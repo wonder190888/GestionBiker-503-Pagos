@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Pago de licencia · Gestion Biker +503</title>
+<link rel="icon" href="favicon.png">
+<style>
+  :root { --ok: #00c853; --blue: #1e6bff; --bg: #0b1220; --card: #121b2e; --text: #e8eefc; --muted: #9fb0d0; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text);
+    background: radial-gradient(1200px 600px at 50% -10%, #1a2d5a 0%, var(--bg) 60%); }
+  .card { width: 100%; max-width: 480px; background: var(--card); border: 1px solid #22304d; border-radius: 18px;
+    padding: 28px 24px; text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+  .logo { width: 168px; height: 168px; object-fit: contain; margin: -6px auto 8px; display: block; }
+  h1 { font-size: 1.45rem; margin: 6px 0 10px; }
+  p { color: var(--muted); line-height: 1.5; margin: 8px 0; }
+  .ref { margin: 16px 0 6px; padding: 12px; border-radius: 12px; background: #0d1526; border: 1px dashed #2b3c60; font-size: .92rem; }
+  .ref b { color: var(--text); word-break: break-all; }
+  .steps { text-align: left; margin: 18px 0 4px; padding: 0 0 0 20px; color: var(--muted); line-height: 1.55; }
+  .steps li { margin: 6px 0; }
+  .ok { color: var(--ok); }
+  footer { margin-top: 20px; font-size: .78rem; color: #6f81a6; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <img class="logo" src="logo.png" alt="Gestion Biker +503">
+    <h1 id="t">Pago de su licencia</h1>
+    <p id="m">Gracias. Su pago de la <b>licencia de Gestion Biker</b> fue enviado a Wompi. Cuando Wompi lo apruebe, sumamos el tiempo de uso a su taller.</p>
+    <p id="why" hidden></p>
+    <div class="ref" id="ref" hidden>Referencia del pago: <b id="refv"></b></div>
+    <ol class="steps" id="steps">
+      <li>Wompi le envía el <b>comprobante</b> a su correo.</li>
+      <li>Activamos los días contratados en su app de Gestion Biker; <span class="ok">su información se conserva</span>.</li>
+      <li>Si el pago fue rechazado o tiene dudas, escríbanos con la referencia de arriba.</li>
+    </ol>
+    <p style="margin-top:14px">Ya puede cerrar esta página.</p>
+    <footer>Gestion Biker +503 · Tu taller en control</footer>
+  </main>
+<script>
+  // Wompi agrega datos del pago a la dirección (por ejemplo idTransaccion). Solo se muestran
+  // como referencia: esta página NO confirma pagos; la confirmación es la de Wompi.
+  try {
+    var q = new URLSearchParams(location.search)
+    var id = q.get('idTransaccion') || q.get('IdTransaccion') || q.get('identificadorEnlaceComercio') || q.get('idEnlace') || ''
+    id = String(id).replace(/[^\w\-]/g, '').slice(0, 64)
+    if (id) { document.getElementById('refv').textContent = id; document.getElementById('ref').hidden = false }
+    // esAprobada solo es una pista (el cliente podría cambiarla); lo que vale es lo que confirma Wompi.
+    var ap = String(q.get('esAprobada') || '').toLowerCase()
+    if (ap === 'false') {
+      document.getElementById('t').textContent = 'Su pago no se completó'
+      document.getElementById('steps').hidden = true
+      document.getElementById('m').textContent = 'Wompi no aprobó el pago, así que no se le cobró y su licencia no cambia. Puede intentarlo de nuevo con otra tarjeta o escribirnos.'
+      var msg = String(q.get('mensaje') || '').slice(0, 160)
+      if (msg) { var w = document.getElementById('why'); w.textContent = 'Motivo indicado por Wompi: ' + msg; w.hidden = false }
+    } else if (ap === 'true') {
+      document.getElementById('t').textContent = '¡Gracias por su pago!'
+    }
+  } catch (e) {}
+</script>
+</body>
+</html>
