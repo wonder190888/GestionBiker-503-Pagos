@@ -165,6 +165,15 @@ await admin('PUT', '/talleres/' + IID, { revincular: true })
 r = await call('POST', '/v1/register', { installId: IID, secret: 'd'.repeat(40) })
 ok(r.status === 200, 'tras «permitir volver a vincular», la reinstalación entra con su nueva clave')
 
+// 11b) Cambio hecho por Soporte dentro de la app → queda en el panel
+r = await call('POST', '/v1/support-change', { edition: 'empresarial', caps: { admins: 2, mecanicos: 7, encargados: 3, rolesExtra: 3 }, hasta: '2027-03-01T23:59:59Z', pago: { monto: 90, nota: '2 meses' } }, { authorization: `Bearer ${IID}:${'d'.repeat(40)}` })
+L = decode(r.body.license)
+st = (await admin('GET', '/estado')).body
+const tt = st.talleres[0]
+ok(tt.plan === 'empresarial' && tt.extras.mecanicos === 2 && tt.caps.mecanicos === 7, 'Soporte cambia nivel y cupos en la app → el panel queda igual (5 + 2 extra)')
+ok(tt.pagadoHasta.startsWith('2027-03-01') && L.p.nivel === 4, 'los días de Soporte quedan en el panel y en la licencia')
+ok(st.pagos.some(p => p.monto === 90 && /Soporte/.test(p.nota)), 'el pago que registró Soporte aparece en Cobros')
+ok(st.eventos.some(e => e.tipo === 'soporte_app'), 'queda en el historial como cambio de Soporte')
 // 12) Planes
 r = await admin('PUT', '/planes', { planes: { empresarial: { precio: 55 } } })
 ok(r.body.planes.empresarial.precio === 55 && r.body.planes.basico.precio === 15, 'el dueño cambia el precio de un plan')

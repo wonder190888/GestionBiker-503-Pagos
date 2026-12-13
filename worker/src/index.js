@@ -207,6 +207,48 @@ async function appCancel(env, t) {
   return appSync(env, await getTaller(env, t.id))
 }
 
+/**
+ * Cambio hecho por SOPORTE dentro de la app del taller (nivel, cupos, días o pago).
+ * Una sola fuente de verdad: se guarda aquí igual que si se hubiera hecho en el panel,
+ * y queda en el historial como «Soporte (en la app)».
+ */
+async function appSupportChange(env, t, req) {
+  const b = await req.json().catch(() => ({}))
+  const P = await plans(env)
+  const sets = [], vals = [], notes = []
+  let plan = t.plan
+  if (b.edition !== undefined) {
+    plan = planFromEdition(b.edition)
+    if (plan !== t.plan) { sets.push('plan = ?'); vals.push(plan); notes.push(`plan ${P[plan].nombre}`) }
+  }
+  if (b.caps && typeof b.caps === 'object') {
+    // Cupos ABSOLUTOS que puso Soporte → usuarios EXTRA sobre los del plan.
+    let cur = {}; try { cur = normalizeExtras(JSON.parse(t.extras || '{}')) } catch { cur = normalizeExtras({}) }
+    const base = P[plan]
+    const ex = { ...cur }
+    for (const k of CAP_KEYS) if (b.caps[k] !== undefined && b.caps[k] !== null) ex[k] = Math.max(0, Math.round(Number(b.caps[k]) || 0) - base[k])
+    const nx = normalizeExtras(ex)
+    if (JSON.stringify(nx) !== JSON.stringify(cur)) { sets.push('extras = ?'); vals.push(JSON.stringify(nx)); notes.push('cupos ' + CAP_KEYS.map(k => `${k} ${base[k] + nx[k]}`).join(', ')) }
+  }
+  if (b.hasta !== undefined) {
+    const h = b.hasta ? new Date(b.hasta) : null
+    if (h && !Number.isNaN(h.getTime())) {
+      sets.push('pagado_hasta = ?'); vals.push(h.toISOString()); notes.push(`licencia hasta ${h.toISOString().slice(0, 10)}`)
+      if (t.estado === 'nuevo' || t.estado === 'cancelado') { sets.push("estado = 'manual'") }
+    } else if (b.hasta === null && t.estado === 'manual') {
+      sets.push("estado = 'nuevo'", 'pagado_hasta = NULL'); notes.push('sin vencimiento')
+    }
+  }
+  if (b.pago && Number(b.pago.monto) > 0) {
+    await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+      .bind(t.id, Math.round(Number(b.pago.monto) * 100) / 100, 'manual', str(b.pago.referencia, 80), ('Soporte (en la app): ' + str(b.pago.nota, 250)).slice(0, 300)).run()
+    notes.push(`pago $${Number(b.pago.monto).toFixed(2)}`)
+  }
+  if (sets.length) await env.DB.prepare(`UPDATE talleres SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, t.id).run()
+  if (notes.length) await event(env, t.id, 'soporte_app', 'Soporte (en la app): ' + notes.join(', ') + '.')
+  return appSync(env, await getTaller(env, t.id))
+}
+
 // ------------------------------ panel del dueño ------------------------------
 const COOKIE = 'gb_panel'
 function cookieOf(req, name) {
@@ -342,6 +384,7 @@ async function handle(req, env, ctx) {
       if (p === '/v1/sync' && M === 'POST') return appSync(env, t, await req.json().catch(() => ({})))
       if (p === '/v1/subscribe' && M === 'POST') return appSubscribe(env, t)
       if (p === '/v1/cancel' && M === 'POST') return appCancel(env, t)
+      if (p === '/v1/support-change' && M === 'POST') return appSupportChange(env, t, req)
       return err(404, 'No encontrado.')
     }
     // Wompi
