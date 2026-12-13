@@ -164,13 +164,33 @@ async function appSync(env, t, b = {}) {
   t = await getTaller(env, t.id)
   const P = await plans(env)
   const lic = await licenseFor(env, t, P)
-  return json({ license: lic.token, suscripcion: publicSubscription(t, P), pagosDisponibles: wompiConfigured(env) })
+  return json({ license: lic.token, suscripcion: publicSubscription(t, P), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env) })
 }
 
-async function appSubscribe(env, t) {
+/** Los 4 planes con el precio que pagaría ESTE taller (su precio propio solo vale para el plan que le asignó el dueño). */
+function plansFor(t, P) {
+  return PLAN_KEYS.map(k => {
+    const x = { ...t, plan: k, precio: k === t.plan ? t.precio : null }
+    return { key: k, nombre: P[k].nombre, nivel: P[k].nivel, precio: effectivePrice(x, P), caps: effectiveCaps(x, P), actual: k === t.plan }
+  })
+}
+
+/** El taller eligió otro plan: el precio propio que tenía era del plan anterior, así que se quita. */
+async function switchPlan(env, t, plan, origen) {
+  if (!plan || plan === t.plan) return t
+  if (!PLAN_KEYS.includes(plan)) throw Object.assign(new Error('Plan inválido.'), { status: 400 })
+  const P = await plans(env)
+  await env.DB.prepare('UPDATE talleres SET plan = ?, precio = NULL WHERE id = ?').bind(plan, t.id).run()
+  await event(env, t.id, 'plan', `${origen}: cambió del plan ${P[t.plan].nombre} al ${P[plan].nombre}.`)
+  return getTaller(env, t.id)
+}
+
+async function appSubscribe(env, t, req) {
   if (!wompiConfigured(env)) return err(503, 'Los pagos en línea todavía no están configurados. Contacte a Soporte.')
   if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
-  if (t.estado === 'suscrito') return err(409, 'Ya tiene una suscripción activa.')
+  if (t.estado === 'suscrito') return err(409, 'Ya tiene una suscripción activa. Use «Cambiar de plan».')
+  const b = req ? await req.json().catch(() => ({})) : {}
+  if (b.plan) { try { t = await switchPlan(env, t, String(b.plan), 'El taller, al suscribirse') } catch (e) { return err(e.status || 400, e.message) } }
   const P = await plans(env)
   const plan = P[t.plan] || P.basico
   const monto = effectivePrice(t, P)
@@ -191,6 +211,32 @@ async function appSubscribe(env, t) {
     await event(env, t.id, 'enlace', `Enlace de suscripción creado por $${monto.toFixed(2)} al mes.`)
   }
   return json({ url, monto })
+}
+
+/** Cambiar de plan con la suscripción activa: el enlace de Wompi pasa al monto del plan nuevo. */
+async function appChangePlan(env, t, req) {
+  const b = await req.json().catch(() => ({}))
+  const plan = String(b.plan || '')
+  if (!PLAN_KEYS.includes(plan)) return err(400, 'Plan inválido.')
+  if (plan === t.plan) return err(409, 'Ya está en ese plan.')
+  if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
+  const before = t
+  t = await switchPlan(env, t, plan, 'El taller desde la app')
+  if (before.estado === 'suscrito' && t.wompi_enlace_id && wompiConfigured(env)) {
+    const P = await plans(env)
+    const monto = effectivePrice(t, P)
+    try {
+      await updateRecurringLink(env, fx(env), t.wompi_enlace_id, { nombre: `Gestion Biker ${P[plan].nombre} - ${t.nombre || 'Taller'}`, monto })
+      await env.DB.prepare('UPDATE talleres SET wompi_monto = ?, alerta = ? WHERE id = ?')
+        .bind(monto, `Cambió al plan ${P[plan].nombre} ($${monto.toFixed(2)}/mes). Confirme en Wompi que el próximo cobro ya sale con ese monto.`, t.id).run()
+    } catch (e) {
+      // No se pudo cambiar el cobro: se deja como estaba.
+      await env.DB.prepare('UPDATE talleres SET plan = ?, precio = ? WHERE id = ?').bind(before.plan, before.precio, t.id).run()
+      await event(env, t.id, 'error_wompi', 'No se pudo cambiar el monto en Wompi: ' + (e.message || e))
+      return err(502, 'No se pudo cambiar el plan en Wompi en este momento. Intente más tarde.')
+    }
+  }
+  return appSync(env, await getTaller(env, t.id))
 }
 
 async function appCancel(env, t) {
@@ -382,7 +428,8 @@ async function handle(req, env, ctx) {
       const t = await appAuth(env, req)
       if (!t) return err(401, 'Instalación no vinculada.')
       if (p === '/v1/sync' && M === 'POST') return appSync(env, t, await req.json().catch(() => ({})))
-      if (p === '/v1/subscribe' && M === 'POST') return appSubscribe(env, t)
+      if (p === '/v1/subscribe' && M === 'POST') return appSubscribe(env, t, req)
+      if (p === '/v1/change-plan' && M === 'POST') return appChangePlan(env, t, req)
       if (p === '/v1/cancel' && M === 'POST') return appCancel(env, t)
       if (p === '/v1/support-change' && M === 'POST') return appSupportChange(env, t, req)
       return err(404, 'No encontrado.')

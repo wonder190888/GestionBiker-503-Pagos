@@ -174,6 +174,26 @@ ok(tt.plan === 'empresarial' && tt.extras.mecanicos === 2 && tt.caps.mecanicos =
 ok(tt.pagadoHasta.startsWith('2027-03-01') && L.p.nivel === 4, 'los días de Soporte quedan en el panel y en la licencia')
 ok(st.pagos.some(p => p.monto === 90 && /Soporte/.test(p.nota)), 'el pago que registró Soporte aparece en Cobros')
 ok(st.eventos.some(e => e.tipo === 'soporte_app'), 'queda en el historial como cambio de Soporte')
+// 11c) El taller elige su plan
+await admin('PUT', '/talleres/' + IID, { estado: 'nuevo' })
+const AUTH2 = { authorization: `Bearer ${IID}:${'d'.repeat(40)}` }
+r = await call('POST', '/v1/sync', {}, AUTH2)
+ok(Array.isArray(r.body.planes) && r.body.planes.length === 4 && r.body.planes.find(x => x.key === 'empresarial').precio === 45 + 0, 'la app recibe los 4 planes con su precio')
+await admin('PUT', '/talleres/' + IID, { plan: 'profesional', precio: 30, costoExtras: 0, extras: {} })
+r = await call('POST', '/v1/sync', {}, AUTH2)
+ok(r.body.planes.find(x => x.key === 'profesional').precio === 30 && r.body.planes.find(x => x.key === 'intermedio').precio === 25, 'el precio propio solo vale para el plan que le asignó el dueño')
+const n0 = W.nextId
+r = await call('POST', '/v1/subscribe', { plan: 'intermedio' }, AUTH2)
+ok(r.status === 200 && W.links[String(n0)].monto === 25, 'al suscribirse elige Intermedio y el enlace sale por $25')
+st = (await admin('GET', '/estado')).body
+ok(st.talleres[0].plan === 'intermedio' && st.talleres[0].precio === null, 'el panel queda con el plan elegido')
+W.subs[String(n0)] = [{ id: 'S9', fechaCreacion: new Date().toISOString(), fechaInicio: new Date().toISOString(), monto: 25, pagosRealizados: 1, estado: 1 }]
+db.prepare("UPDATE talleres SET revisado = NULL").run()
+await call('POST', '/v1/sync', {}, AUTH2)
+r = await call('POST', '/v1/change-plan', { plan: 'empresarial' }, AUTH2)
+ok(r.status === 200 && W.links[String(n0)].monto === 45 && decode(r.body.license).p.nivel === 4, 'suscrito: cambia a Empresarial y Wompi pasa a $45')
+st = (await admin('GET', '/estado')).body
+ok(/Empresarial/.test(st.talleres[0].alerta), 'el dueño recibe aviso para confirmar el monto en Wompi')
 // 12) Planes
 r = await admin('PUT', '/planes', { planes: { empresarial: { precio: 55 } } })
 ok(r.body.planes.empresarial.precio === 55 && r.body.planes.basico.precio === 15, 'el dueño cambia el precio de un plan')
