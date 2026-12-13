@@ -203,6 +203,40 @@ const env2 = { ...env, WOMPI_APP_ID: '' }
 const r3 = await worker.fetch(new Request(BASE + '/v1/subscribe', { method: 'POST', headers: { authorization: `Bearer ${IID}:${'d'.repeat(40)}` } }), env2, {})
 ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pagar')
 
+// 14) Empresas con sucursales
+{
+  const A = { authorization: `Bearer ${IID}:${'d'.repeat(40)}` }
+  const IID2 = 'inst-taller-0002', S2 = 'e'.repeat(40), B = { authorization: `Bearer ${IID2}:${S2}` }
+  await call('POST', '/v1/register', { installId: IID2, secret: S2, nombre: 'Sucursal Centro', edition: 'basica' })
+  await admin('PUT', '/talleres/' + IID, { plan: 'intermedio' })
+  ok((await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo' }, A)).status === 403, 'crear empresa exige plan Empresarial')
+  await admin('PUT', '/talleres/' + IID, { plan: 'empresarial' })
+  r = await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo' }, A)
+  const codigo = r.body.codigo
+  ok(r.status === 200 && r.body.empresa.esMatriz && /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{2}$/.test(codigo), 'la casa matriz crea la empresa y recibe su código')
+  ok((await call('POST', '/v1/empresa/unirse', { codigo }, B)).status === 403, 'unirse exige plan Empresarial')
+  await admin('PUT', '/talleres/' + IID2, { plan: 'empresarial' })
+  ok((await call('POST', '/v1/empresa/unirse', { codigo: 'XXXX-XXXX-XX' }, B)).status === 404, 'código falso rechazado')
+  r = await call('POST', '/v1/empresa/unirse', { codigo }, B)
+  ok(r.body.empresa === null && r.body.solicitud && r.body.solicitud.estado === 'pendiente', 'con el código queda pendiente de aprobación')
+  ok((await call('POST', '/v1/sync/push', { cambios: [] }, B)).status === 409, 'sin aprobar no comparte datos')
+  st = (await admin('GET', '/estado')).body
+  ok(st.solicitudes.length === 1 && st.empresas[0].nombre === 'Motos Rayo', 'el dueño ve la solicitud en el panel')
+  await admin('POST', '/solicitudes/' + st.solicitudes[0].id, { aprobar: true })
+  r = await call('POST', '/v1/empresa', {}, B)
+  ok(r.body.empresa && r.body.sucursales.length === 2, 'aprobada: ya es sucursal')
+  const t1 = '2026-12-01T10:00:00.000Z', t2 = '2026-12-02T10:00:00.000Z'
+  await call('POST', '/v1/sync/push', { cambios: [{ tipo: 'cliente', id: 'cli_aaaaaaaa', data: { firstName1: 'Juan', phone: '7000' }, actualizado: t1 }] }, A)
+  r = await call('POST', '/v1/sync/pull', { desde: 0 }, B)
+  ok(r.body.cambios.length === 1 && r.body.cambios[0].data.firstName1 === 'Juan' && r.body.cambios[0].sucursal === 'Taller El Rayo', 'la sucursal recibe el cliente de la otra')
+  ok((await call('POST', '/v1/sync/pull', { desde: 0 }, A)).body.cambios.length === 0, 'nadie recibe de vuelta sus propios cambios')
+  await call('POST', '/v1/sync/push', { cambios: [{ tipo: 'cliente', id: 'cli_aaaaaaaa', data: { firstName1: 'Juan Carlos', phone: '7000' }, actualizado: t2 }] }, B)
+  await call('POST', '/v1/sync/push', { cambios: [{ tipo: 'cliente', id: 'cli_aaaaaaaa', data: { firstName1: 'VIEJO' }, actualizado: t1 }] }, A)
+  r = await call('POST', '/v1/sync/pull', { desde: 0 }, A)
+  ok(r.body.cambios.length === 1 && r.body.cambios[0].data.firstName1 === 'Juan Carlos', 'gana el cambio más reciente')
+  await admin('DELETE', '/empresas/' + st.empresas[0].id + '/talleres/' + IID2)
+  ok((await call('POST', '/v1/sync/pull', { desde: 0 }, B)).status === 409, 'al separarla deja de compartir')
+}
 ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cortos: 31 ene + 1 mes = 28 feb')
 console.log(fails ? `FALLARON ${fails}` : 'LICENCIAS OK')
 process.exit(fails ? 1 : 0)

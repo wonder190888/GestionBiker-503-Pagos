@@ -16,6 +16,7 @@ import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, e
 import { signLicense, sha256Hex, safeEqual, makeSession, checkSession } from './crypto.js'
 import { wompiConfigured, createRecurringLink, updateRecurringLink, disableRecurringLink, listSubscriptions, validWebhook } from './wompi.js'
 import { PANEL_HTML } from './panel.js'
+import { appEmpresa, syncPush, syncPull, adminEmpresas, adminEmpresaAction, empresaInfo } from './empresas.js'
 
 const DAY = 86400e3
 const MARGIN_DAYS = 3 // días de margen después de cada fecha de cobro
@@ -164,7 +165,8 @@ async function appSync(env, t, b = {}) {
   t = await getTaller(env, t.id)
   const P = await plans(env)
   const lic = await licenseFor(env, t, P)
-  return json({ license: lic.token, suscripcion: publicSubscription(t, P), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env) })
+  const emp = await empresaInfo(env, t)
+  return json({ license: lic.token, suscripcion: publicSubscription(t, P), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env), empresa: emp.empresa ? { id: emp.empresa.id, nombre: emp.empresa.nombre } : null })
 }
 
 /** Los 4 planes con el precio que pagaría ESTE taller (su precio propio solo vale para el plan que le asignó el dueño). */
@@ -336,7 +338,7 @@ async function adminState(env) {
   const { results: ts } = await env.DB.prepare('SELECT * FROM talleres ORDER BY creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
-  return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso() })
+  return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ...(await adminEmpresas(env)) })
 }
 
 async function adminUpdateTaller(env, id, req) {
@@ -432,6 +434,12 @@ async function handle(req, env, ctx) {
       if (p === '/v1/change-plan' && M === 'POST') return appChangePlan(env, t, req)
       if (p === '/v1/cancel' && M === 'POST') return appCancel(env, t)
       if (p === '/v1/support-change' && M === 'POST') return appSupportChange(env, t, req)
+      // Empresas con sucursales (plan Empresarial)
+      const helpers = { event, json, err }
+      const me = p.match(/^\/v1\/empresa(?:\/(crear|codigo|unirse))?$/)
+      if (me && M === 'POST') return appEmpresa(env, t, me[1] || 'estado', req, helpers)
+      if (p === '/v1/sync/push' && M === 'POST') return syncPush(env, t, req, helpers)
+      if (p === '/v1/sync/pull' && M === 'POST') return syncPull(env, t, req, helpers)
       return err(404, 'No encontrado.')
     }
     // Wompi
@@ -453,6 +461,7 @@ async function handle(req, env, ctx) {
       if (p === '/admin/api/estado' && M === 'GET') return adminState(env)
       if (p === '/admin/api/planes' && M === 'PUT') return adminPlans(env, req)
       if (p === '/admin/api/revisar' && M === 'POST') { const n = await refreshAll(env); return json({ ok: true, revisados: n }) }
+      if (p.startsWith('/admin/api/empresas') || p.startsWith('/admin/api/solicitudes')) return adminEmpresaAction(env, p.slice('/admin/api'.length), M, req, { event, json, err })
       const m = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})(\/cancelar)?$/)
       if (m && M === 'PUT' && !m[2]) return adminUpdateTaller(env, m[1], req)
       if (m && M === 'POST' && m[2]) return adminCancel(env, m[1])

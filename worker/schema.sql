@@ -53,3 +53,46 @@ CREATE TABLE IF NOT EXISTS config (
   clave TEXT PRIMARY KEY,
   valor TEXT NOT NULL
 );
+
+-- ============================ EMPRESAS (sucursales) ============================
+CREATE TABLE IF NOT EXISTS empresas (
+  id TEXT PRIMARY KEY,
+  nombre TEXT NOT NULL,
+  matriz_id TEXT NOT NULL DEFAULT '',
+  auto_aprobar INTEGER NOT NULL DEFAULT 0,
+  creado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS sucursales (
+  taller_id TEXT PRIMARY KEY,
+  empresa_id TEXT NOT NULL,
+  unido TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS sucursales_empresa ON sucursales(empresa_id);
+CREATE TABLE IF NOT EXISTS invitaciones (
+  codigo TEXT PRIMARY KEY,
+  empresa_id TEXT NOT NULL,
+  creado_por TEXT NOT NULL DEFAULT '',
+  expira TEXT NOT NULL,
+  usos INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS solicitudes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  empresa_id TEXT NOT NULL,
+  taller_id TEXT NOT NULL,
+  estado TEXT NOT NULL DEFAULT 'pendiente', -- pendiente | aprobada | rechazada
+  creado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  resuelto TEXT
+);
+-- Datos compartidos entre las sucursales de una empresa (el último cambio gana).
+CREATE TABLE IF NOT EXISTS sync_registros (
+  empresa_id TEXT NOT NULL,
+  tipo TEXT NOT NULL,          -- cliente | moto | orden
+  id TEXT NOT NULL,
+  origen TEXT NOT NULL,        -- taller que hizo el último cambio
+  data TEXT NOT NULL DEFAULT '{}',
+  actualizado TEXT NOT NULL,
+  borrado INTEGER NOT NULL DEFAULT 0,
+  seq INTEGER NOT NULL,
+  PRIMARY KEY (empresa_id, tipo, id)
+);
+CREATE INDEX IF NOT EXISTS sync_seq ON sync_registros(empresa_id, seq);

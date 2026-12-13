@@ -36,10 +36,15 @@ dialog::backdrop{background:rgba(0,0,0,.6)}label{display:block;font-size:12px;co
 <main>
   <div id="avisos"></div>
   <div class="grid" id="resumen" style="margin-bottom:16px"></div>
-  <div class="tabs"><button data-t="talleres" class="on">Talleres</button><button data-t="planes">Planes y precios</button><button data-t="pagos">Cobros</button><button data-t="eventos">Historial</button></div>
+  <div class="tabs"><button data-t="talleres" class="on">Talleres</button><button data-t="empresas">Empresas</button><button data-t="planes">Planes y precios</button><button data-t="pagos">Cobros</button><button data-t="eventos">Historial</button></div>
   <section id="t-talleres" class="card"><h2>Talleres</h2><input id="buscar" placeholder="Buscar taller…" style="margin-bottom:10px">
     <div style="overflow:auto"><table><thead><tr><th>Taller</th><th>Plan</th><th class="right">Precio/mes</th><th>Estado</th><th>Pagado hasta</th><th class="right">Cobros</th><th>Visto</th></tr></thead><tbody id="tt"></tbody></table></div>
     <p class="muted small">Los talleres aparecen solos cuando su Gestion Biker se conecta. Toque uno para ponerle plan, precio propio, usuarios extra, días o suspenderlo.</p></section>
+  <section id="t-empresas" class="card" hidden><h2>Empresas con sucursales (plan Empresarial)</h2>
+    <p class="muted small">Las sucursales de una empresa comparten clientes, motos e historial de órdenes. El dueño crea la empresa desde su app y las otras sucursales se unen con el código; aquí usted aprueba cada ingreso.</p>
+    <div id="esol"></div><div id="elist"></div>
+    <div class="card" style="margin:12px 0 0"><b>Crear empresa</b><div class="grid" style="margin-top:6px"><div><label>Nombre</label><input id="enom" placeholder="Ej. Motos Rayo"></div><div><label>Casa matriz</label><select id="emat"></select></div></div>
+    <div class="row" style="margin-top:10px"><button class="primary" id="ecrear">Crear empresa</button><span id="emsg" class="small muted"></span></div></div></section>
   <section id="t-planes" class="card" hidden><h2>Planes y precios de fábrica</h2>
     <p class="muted small">Precio mensual y topes de cada plan. A cada taller le puede poner su propio precio y usuarios extra desde «Talleres».</p>
     <div style="overflow:auto"><table><thead><tr><th>Plan</th><th>Precio/mes ($)</th><th>Admins</th><th>Mecánicos</th><th>Encargados</th><th>Roles extra</th></tr></thead><tbody id="tp"></tbody></table></div>
@@ -65,15 +70,33 @@ function render(){
  $('#wompi').textContent=S.wompi?'Wompi conectado':'Wompi sin configurar';$('#wompi').style.background=S.wompi?'#0f3d22':'#4a1f24';
  const ts=S.talleres,act=ts.filter(t=>t.estado==='suscrito');
  const mrr=act.reduce((a,t)=>a+t.precioEfectivo,0);
- $('#resumen').innerHTML=[['Talleres',ts.length],['Suscritos',act.length],['Ingreso mensual',money(mrr)],['Con alerta',ts.filter(t=>t.alerta).length]].map(([k,v])=>'<div class="card" style="margin:0"><div class="muted small">'+k+'</div><div style="font-size:22px;font-weight:700">'+v+'</div></div>').join('');
+ $('#resumen').innerHTML=[['Talleres',ts.length],['Suscritos',act.length],['Ingreso mensual',money(mrr)],['Con alerta',ts.filter(t=>t.alerta).length],['Solicitudes',(S.solicitudes||[]).length]].map(([k,v])=>'<div class="card" style="margin:0"><div class="muted small">'+k+'</div><div style="font-size:22px;font-weight:700">'+v+'</div></div>').join('');
  $('#avisos').innerHTML=(S.wompi?'':'<div class="alert bad">Wompi todavía no está configurado: los talleres no pueden suscribirse. Faltan WOMPI_APP_ID y WOMPI_API_SECRET.</div>')+ts.filter(t=>t.alerta).map(t=>'<div class="alert bad"><b>'+esc(t.nombre||t.id)+':</b> '+esc(t.alerta)+'</div>').join('');
  const q=($('#buscar').value||'').toLowerCase();
  $('#tt').innerHTML=ts.filter(t=>!q||(t.nombre+' '+t.telefono+' '+t.email+' '+t.id).toLowerCase().includes(q)).map(t=>'<tr class="click" data-id="'+esc(t.id)+'"><td><b>'+esc(t.nombre||'(sin nombre)')+'</b><div class="muted small">'+esc(t.telefono||'')+' '+esc(t.email||'')+'</div></td><td>'+esc(S.planes[t.plan]?.nombre||t.plan)+'</td><td class="right">'+money(t.precioEfectivo)+(t.precio!==null&&t.precio!==undefined?' <span class="pill">propio</span>':'')+'</td><td><span class="pill p-'+t.estado+'">'+(EST[t.estado]||t.estado)+'</span>'+(t.alerta?' ⚠️':'')+'</td><td>'+fdate(t.pagadoHasta)+'</td><td class="right">'+t.pagos+'</td><td class="small muted">'+fdt(t.visto)+'</td></tr>').join('')||'<tr><td colspan="7" class="muted">Todavía no se ha conectado ningún taller.</td></tr>';
  $('#tp').innerHTML=Object.entries(S.planes).map(([k,p])=>'<tr><td><b>'+esc(p.nombre)+'</b></td>'+['precio','admins','mecanicos','encargados','rolesExtra'].map(f=>'<td><input data-p="'+k+'" data-f="'+f+'" type="number" min="0" step="'+(f==='precio'?'0.01':'1')+'" value="'+p[f]+'"></td>').join('')+'</tr>').join('');
  $('#tpg').innerHTML=S.pagos.map(p=>'<tr><td>'+fdt(p.fecha)+'</td><td>'+esc(p.nombre||p.taller_id)+'</td><td class="right">'+money(p.monto)+'</td><td>'+(p.fuente==='wompi'?'Wompi':'Manual')+'</td><td class="small muted">'+esc(p.nota)+' '+esc(p.referencia)+'</td></tr>').join('')||'<tr><td colspan="5" class="muted">Sin cobros todavía.</td></tr>';
+ renderEmp();
  $('#tev').innerHTML=S.eventos.map(e=>'<tr><td class="small">'+fdt(e.fecha)+'</td><td>'+esc(e.nombre||'')+'</td><td>'+esc(e.detalle)+'</td></tr>').join('');
  document.querySelectorAll('#tt tr.click').forEach(tr=>tr.onclick=()=>openT(tr.dataset.id));
 }
+function renderEmp(){const E=S.empresas||[],SO=S.solicitudes||[],tn=id=>(S.talleres.find(t=>t.id===id)||{}).nombre||id;
+ $('#esol').innerHTML=SO.map(s=>'<div class="alert"><b>'+esc(s.taller)+'</b> pide unirse a <b>'+esc(s.empresa)+'</b> · '+fdt(s.creado)+' <button type="button" class="primary" data-ap="'+s.id+'">Aprobar</button> <button type="button" data-re="'+s.id+'">Rechazar</button></div>').join('');
+ const libres=S.talleres.filter(t=>!E.some(e=>e.sucursales.some(x=>x.id===t.id)));
+ $('#elist').innerHTML=E.map(e=>'<div class="card" style="margin:10px 0 0"><div class="row" style="justify-content:space-between"><b style="font-size:15px">'+esc(e.nombre)+'</b><label class="small" style="margin:0;display:flex;gap:6px;align-items:center;width:auto"><input type="checkbox" style="width:auto" data-auto="'+e.id+'"'+(e.autoAprobar?' checked':'')+'> Aprobar ingresos automáticamente</label></div>'+
+  '<div class="small muted">Datos compartidos: '+(e.datos.cliente||0)+' clientes · '+(e.datos.moto||0)+' motos · '+(e.datos.orden||0)+' órdenes</div>'+
+  '<table style="margin-top:6px"><tbody>'+e.sucursales.map(x=>'<tr><td>'+esc(x.nombre||x.id)+(x.id===e.matrizId?' <span class="pill">casa matriz</span>':'')+'</td><td>'+esc(S.planes[x.plan]?.nombre||x.plan)+'</td><td><span class="pill p-'+x.estado+'">'+(EST[x.estado]||x.estado)+'</span></td><td class="right"><button type="button" data-quitar="'+e.id+'|'+x.id+'">Separar</button></td></tr>').join('')+'</tbody></table>'+
+  '<div class="row" style="margin-top:8px"><select data-addsel="'+e.id+'" style="max-width:280px"><option value="">Agregar taller…</option>'+libres.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.nombre||t.id)+'</option>').join('')+'</select><button type="button" data-add="'+e.id+'">Agregar</button><button type="button" data-cod="'+e.id+'">Generar código de invitación</button><span class="mono" data-codout="'+e.id+'"></span></div></div>').join('')||'<p class="muted small">Todavía no hay empresas.</p>';
+ $('#emat').innerHTML='<option value="">(sin casa matriz)</option>'+libres.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.nombre||t.id)+'</option>').join('');
+ const go=async(f)=>{try{await f();await load()}catch(e){alertBox(e.message)}};
+ document.querySelectorAll('[data-ap]').forEach(b=>b.onclick=()=>go(()=>api('/solicitudes/'+b.dataset.ap,{method:'POST',body:{aprobar:true}})));
+ document.querySelectorAll('[data-re]').forEach(b=>b.onclick=()=>go(()=>api('/solicitudes/'+b.dataset.re,{method:'POST',body:{aprobar:false}})));
+ document.querySelectorAll('[data-auto]').forEach(c=>c.onchange=()=>go(()=>api('/empresas/'+c.dataset.auto,{method:'PUT',body:{autoAprobar:c.checked}})));
+ document.querySelectorAll('[data-quitar]').forEach(b=>b.onclick=()=>{if(b.dataset.sure!=='1'){b.dataset.sure='1';b.textContent='¿Seguro? Toque otra vez';return}const[e,t]=b.dataset.quitar.split('|');go(()=>api('/empresas/'+e+'/talleres/'+encodeURIComponent(t),{method:'DELETE'}))});
+ document.querySelectorAll('[data-add]').forEach(b=>b.onclick=()=>{const v=document.querySelector('[data-addsel="'+b.dataset.add+'"]').value;if(v)go(()=>api('/empresas/'+b.dataset.add+'/talleres/'+encodeURIComponent(v),{method:'POST',body:{}}))});
+ document.querySelectorAll('[data-cod]').forEach(b=>b.onclick=async()=>{try{const r=await api('/empresas/'+b.dataset.cod,{method:'POST',body:{codigo:true}});document.querySelector('[data-codout="'+b.dataset.cod+'"]').textContent=' '+r.codigo+' (vence en 48 h)'}catch(e){alertBox(e.message)}});
+}
+$('#ecrear').onclick=async()=>{try{await api('/empresas',{method:'POST',body:{nombre:$('#enom').value,matrizId:$('#emat').value}});$('#enom').value='';$('#emsg').textContent='Empresa creada.';await load()}catch(e){$('#emsg').textContent=e.message}};
 function openT(id){cur=S.talleres.find(t=>t.id===id);if(!cur)return;const t=cur;$('#derr').hidden=true;$('#dok').hidden=true;
  $('#dtitle').textContent=t.nombre||'Taller';
  $('#dbody').innerHTML='<div class="muted small mono">'+esc(t.id)+' · v'+esc(t.version)+' · desde '+fdate(t.creado)+'</div>'+(t.alerta?'<div class="alert bad">'+esc(t.alerta)+' <button type="button" id="clrA">Ya lo revisé</button></div>':'')+
@@ -99,7 +122,7 @@ async function save(extra){$('#derr').hidden=true;$('#dok').hidden=true;const t=
  try{const r=await api('/talleres/'+encodeURIComponent(t.id),{method:'PUT',body});await load();openT(t.id);ok(r.aviso||'Guardado. La app del taller lo recibe en su próxima conexión (máximo 1 hora, o al momento si presionan «Actualizar» en Mi suscripción).')}catch(e){bad(e.message)}}
 $('#dsave').onclick=()=>save();$('#dclose').onclick=()=>$('#dlg').close();
 $('#buscar').oninput=render;
-document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));['talleres','planes','pagos','eventos'].forEach(k=>$('#t-'+k).hidden=k!==tab)});
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));['talleres','empresas','planes','pagos','eventos'].forEach(k=>$('#t-'+k).hidden=k!==tab)});
 $('#gplanes').onclick=async()=>{const planes={};document.querySelectorAll('#tp input').forEach(i=>{(planes[i.dataset.p]=planes[i.dataset.p]||{})[i.dataset.f]=Number(i.value)});
  try{await api('/planes',{method:'PUT',body:{planes}});$('#pmsg').textContent='Guardado.';await load()}catch(e){$('#pmsg').textContent=e.message}};
 $('#revisar').onclick=async()=>{$('#revisar').disabled=true;try{await api('/revisar',{method:'POST'});await load()}catch(e){alertBox(e.message)}finally{$('#revisar').disabled=false}};
