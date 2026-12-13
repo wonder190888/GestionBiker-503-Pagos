@@ -1,0 +1,14 @@
+# Lo completa el workflow (deploy-worker.yml): database_id se obtiene/crea en Cloudflare.
+name = "gestionbiker-licencias"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "gestionbiker-licencias"
+database_id = "__DATABASE_ID__"
+
+# Revisa los cobros de Wompi cada hora (además del aviso por webhook).
+[triggers]
+crons = ["17 * * * *"]

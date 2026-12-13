@@ -1,0 +1,80 @@
+name: Publicar servicio de licencias
+
+on:
+  push:
+    branches: [main]
+    paths: ['worker/**', '.github/workflows/deploy-worker.yml']
+  workflow_dispatch:
+
+concurrency: deploy-worker
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+
+      - name: Pruebas del servicio
+        run: node worker/test/run.mjs
+
+      - name: Revisar claves de Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Faltan los secretos CLOUDFLARE_API_TOKEN y/o CLOUDFLARE_ACCOUNT_ID (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+
+      - name: Base de datos y configuración
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npm i --no-save --silent wrangler@4
+          ID=$(npx wrangler d1 list --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const a=JSON.parse(s);const d=a.find(x=>x.name==='gestionbiker-licencias');process.stdout.write(d?d.uuid:'')})")
+          if [ -z "$ID" ]; then
+            npx wrangler d1 create gestionbiker-licencias
+            ID=$(npx wrangler d1 list --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const a=JSON.parse(s);process.stdout.write(a.find(x=>x.name==='gestionbiker-licencias').uuid)})")
+          fi
+          sed "s/__DATABASE_ID__/$ID/" wrangler.template.toml > wrangler.toml
+          npx wrangler d1 execute gestionbiker-licencias --remote --file schema.sql --yes
+
+      - name: Publicar
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx wrangler deploy | tee /tmp/deploy.txt
+          URL=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' /tmp/deploy.txt | head -1)
+          echo "### Servicio de licencias publicado" >> $GITHUB_STEP_SUMMARY
+          echo "- Dirección: $URL" >> $GITHUB_STEP_SUMMARY
+          echo "- Panel del dueño: $URL/admin" >> $GITHUB_STEP_SUMMARY
+          echo "- Webhook para Wompi: $URL/wompi/webhook" >> $GITHUB_STEP_SUMMARY
+
+      - name: Claves del servicio (sin mostrarlas)
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          WOMPI_APP_ID: ${{ secrets.WOMPI_APP_ID }}
+          WOMPI_API_SECRET: ${{ secrets.WOMPI_API_SECRET }}
+        run: |
+          set -e
+          # Si no se puede leer la lista, se detiene (nunca se debe crear otra firma por error).
+          EXIST=$(npx wrangler secret list --format json)
+          # La firma de licencias se crea UNA sola vez, aquí mismo, y solo vive en Cloudflare.
+          # (Su parte pública es la que lleva Gestion Biker para comprobar las licencias.)
+          node scripts/make-secrets.mjs "$EXIST" > /tmp/secrets.json
+          if [ "$(cat /tmp/secrets.json)" != "{}" ]; then npx wrangler secret bulk /tmp/secrets.json; fi
+          rm -f /tmp/secrets.json
+          [ -z "$ADMIN_PASSWORD" ] && echo "::warning::Falta ADMIN_PASSWORD: el panel no dejará entrar hasta que lo agregue."
+          [ -z "$WOMPI_APP_ID" ] && echo "::warning::Faltan las claves de Wompi: los talleres todavía no podrán suscribirse."
+          exit 0

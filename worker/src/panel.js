@@ -1,0 +1,111 @@
+// Panel del dueño (una sola página, sin librerías). Se sirve en /admin.
+export const PANEL_HTML = `<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>Licencias · Gestion Biker +503</title>
+<style>
+:root{--bg:#0b1220;--card:#121b2e;--line:#22304d;--text:#e8eefc;--muted:#9fb0d0;--ok:#00c853;--warn:#ffb300;--bad:#ff5252;--blue:#2f7bff}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);font-size:14px}
+header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);background:#0d1526;position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;flex:1}main{max-width:1200px;margin:0 auto;padding:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 12px}.muted{color:var(--muted)}.small{font-size:12px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}tr.click{cursor:pointer}tr.click:hover{background:#17223a}
+input,select,textarea{background:#0d1526;color:var(--text);border:1px solid #2b3c60;border-radius:8px;padding:7px 9px;font:inherit;width:100%}
+button{background:#1d2a45;color:var(--text);border:1px solid #2b3c60;border-radius:8px;padding:8px 12px;font:inherit;cursor:pointer}
+button.primary{background:var(--blue);border-color:var(--blue)}button.danger{background:#5a1d24;border-color:#7d2a33}
+button:disabled{opacity:.5;cursor:default}
+.pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;border:1px solid var(--line)}
+.p-suscrito{background:#0f3d22;border-color:#1c6b3d}.p-cancelado{background:#4a1f24}.p-suspendido{background:#4a1f24}.p-manual{background:#3d3410}.p-nuevo{background:#1d2a45}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.alert{padding:10px 12px;border-radius:10px;background:#3d3410;border:1px solid #6b5a1c;margin:8px 0}.alert.bad{background:#4a1f24;border-color:#7d2a33}.alert.ok{background:#0f3d22;border-color:#1c6b3d}
+dialog{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:14px;max-width:640px;width:95%;padding:18px}
+dialog::backdrop{background:rgba(0,0,0,.6)}label{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}
+#login{max-width:360px;margin:12vh auto}.right{text-align:right}.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.tabs{display:flex;gap:6px;margin-bottom:12px}.tabs button.on{background:var(--blue);border-color:var(--blue)}
+</style></head><body>
+<div id="login" class="card" hidden>
+  <h2>Panel de licencias</h2><p class="muted small">Gestion Biker +503 · solo el dueño</p>
+  <label>Contraseña</label><input id="pw" type="password" autocomplete="current-password">
+  <div id="lerr" class="alert bad" hidden></div>
+  <div style="margin-top:12px"><button class="primary" id="lbtn" style="width:100%">Entrar</button></div>
+</div>
+<div id="app" hidden>
+<header><h1>🏍️ Licencias · Gestion Biker +503</h1><span id="wompi" class="pill"></span>
+<button id="revisar" title="Consultar Wompi ahora">↻ Revisar cobros</button><button id="salir">Salir</button></header>
+<main>
+  <div id="avisos"></div>
+  <div class="grid" id="resumen" style="margin-bottom:16px"></div>
+  <div class="tabs"><button data-t="talleres" class="on">Talleres</button><button data-t="planes">Planes y precios</button><button data-t="pagos">Cobros</button><button data-t="eventos">Historial</button></div>
+  <section id="t-talleres" class="card"><h2>Talleres</h2><input id="buscar" placeholder="Buscar taller…" style="margin-bottom:10px">
+    <div style="overflow:auto"><table><thead><tr><th>Taller</th><th>Plan</th><th class="right">Precio/mes</th><th>Estado</th><th>Pagado hasta</th><th class="right">Cobros</th><th>Visto</th></tr></thead><tbody id="tt"></tbody></table></div>
+    <p class="muted small">Los talleres aparecen solos cuando su Gestion Biker se conecta. Toque uno para ponerle plan, precio propio, usuarios extra, días o suspenderlo.</p></section>
+  <section id="t-planes" class="card" hidden><h2>Planes y precios de fábrica</h2>
+    <p class="muted small">Precio mensual y topes de cada plan. A cada taller le puede poner su propio precio y usuarios extra desde «Talleres».</p>
+    <div style="overflow:auto"><table><thead><tr><th>Plan</th><th>Precio/mes ($)</th><th>Admins</th><th>Mecánicos</th><th>Encargados</th><th>Roles extra</th></tr></thead><tbody id="tp"></tbody></table></div>
+    <div class="row" style="margin-top:12px"><button class="primary" id="gplanes">Guardar planes</button><span id="pmsg" class="muted small"></span></div></section>
+  <section id="t-pagos" class="card" hidden><h2>Cobros</h2><div style="overflow:auto"><table><thead><tr><th>Fecha</th><th>Taller</th><th class="right">Monto</th><th>Fuente</th><th>Detalle</th></tr></thead><tbody id="tpg"></tbody></table></div></section>
+  <section id="t-eventos" class="card" hidden><h2>Historial</h2><div style="overflow:auto"><table><thead><tr><th>Fecha</th><th>Taller</th><th>Qué pasó</th></tr></thead><tbody id="tev"></tbody></table></div></section>
+</main></div>
+<dialog id="dlg"><form method="dialog" id="dform" onsubmit="return false"><h2 id="dtitle" style="margin-top:0"></h2><div id="dbody"></div>
+<div id="derr" class="alert bad" hidden></div><div id="dok" class="alert ok" hidden></div>
+<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="button" id="dclose">Cerrar</button><button type="button" class="primary" id="dsave">Guardar</button></div></form></dialog>
+<script>
+const $=s=>document.querySelector(s);let S=null,cur=null,tab='talleres';
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=v=>'$'+Number(v||0).toFixed(2);const fdate=v=>v?new Date(v).toLocaleDateString('es-SV',{day:'2-digit',month:'short',year:'numeric'}):'—';
+const fdt=v=>v?new Date(v).toLocaleString('es-SV',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}):'—';
+const EST={nuevo:'Sin suscripción',suscrito:'Suscrito',cancelado:'Cancelado',manual:'Manual',suspendido:'Suspendido'};
+const CAPN={admins:'Admins',mecanicos:'Mecánicos',encargados:'Encargados',rolesExtra:'Roles extra'};
+async function api(path,opt={}){const r=await fetch('/admin/api'+path,{method:opt.method||'GET',headers:{'content-type':'application/json','x-panel':'1'},body:opt.body?JSON.stringify(opt.body):undefined,credentials:'same-origin'});
+ const j=await r.json().catch(()=>({}));if(r.status===401&&path!=='/login'){show(false);throw new Error(j.error||'Inicie sesión')}if(!r.ok)throw new Error(j.error||('Error '+r.status));return j}
+function show(app){$('#app').hidden=!app;$('#login').hidden=app;if(!app)setTimeout(()=>$('#pw').focus(),50)}
+async function load(){S=await api('/estado');show(true);render()}
+function render(){
+ $('#wompi').textContent=S.wompi?'Wompi conectado':'Wompi sin configurar';$('#wompi').style.background=S.wompi?'#0f3d22':'#4a1f24';
+ const ts=S.talleres,act=ts.filter(t=>t.estado==='suscrito');
+ const mrr=act.reduce((a,t)=>a+t.precioEfectivo,0);
+ $('#resumen').innerHTML=[['Talleres',ts.length],['Suscritos',act.length],['Ingreso mensual',money(mrr)],['Con alerta',ts.filter(t=>t.alerta).length]].map(([k,v])=>'<div class="card" style="margin:0"><div class="muted small">'+k+'</div><div style="font-size:22px;font-weight:700">'+v+'</div></div>').join('');
+ $('#avisos').innerHTML=(S.wompi?'':'<div class="alert bad">Wompi todavía no está configurado: los talleres no pueden suscribirse. Faltan WOMPI_APP_ID y WOMPI_API_SECRET.</div>')+ts.filter(t=>t.alerta).map(t=>'<div class="alert bad"><b>'+esc(t.nombre||t.id)+':</b> '+esc(t.alerta)+'</div>').join('');
+ const q=($('#buscar').value||'').toLowerCase();
+ $('#tt').innerHTML=ts.filter(t=>!q||(t.nombre+' '+t.telefono+' '+t.email+' '+t.id).toLowerCase().includes(q)).map(t=>'<tr class="click" data-id="'+esc(t.id)+'"><td><b>'+esc(t.nombre||'(sin nombre)')+'</b><div class="muted small">'+esc(t.telefono||'')+' '+esc(t.email||'')+'</div></td><td>'+esc(S.planes[t.plan]?.nombre||t.plan)+'</td><td class="right">'+money(t.precioEfectivo)+(t.precio!==null&&t.precio!==undefined?' <span class="pill">propio</span>':'')+'</td><td><span class="pill p-'+t.estado+'">'+(EST[t.estado]||t.estado)+'</span>'+(t.alerta?' ⚠️':'')+'</td><td>'+fdate(t.pagadoHasta)+'</td><td class="right">'+t.pagos+'</td><td class="small muted">'+fdt(t.visto)+'</td></tr>').join('')||'<tr><td colspan="7" class="muted">Todavía no se ha conectado ningún taller.</td></tr>';
+ $('#tp').innerHTML=Object.entries(S.planes).map(([k,p])=>'<tr><td><b>'+esc(p.nombre)+'</b></td>'+['precio','admins','mecanicos','encargados','rolesExtra'].map(f=>'<td><input data-p="'+k+'" data-f="'+f+'" type="number" min="0" step="'+(f==='precio'?'0.01':'1')+'" value="'+p[f]+'"></td>').join('')+'</tr>').join('');
+ $('#tpg').innerHTML=S.pagos.map(p=>'<tr><td>'+fdt(p.fecha)+'</td><td>'+esc(p.nombre||p.taller_id)+'</td><td class="right">'+money(p.monto)+'</td><td>'+(p.fuente==='wompi'?'Wompi':'Manual')+'</td><td class="small muted">'+esc(p.nota)+' '+esc(p.referencia)+'</td></tr>').join('')||'<tr><td colspan="5" class="muted">Sin cobros todavía.</td></tr>';
+ $('#tev').innerHTML=S.eventos.map(e=>'<tr><td class="small">'+fdt(e.fecha)+'</td><td>'+esc(e.nombre||'')+'</td><td>'+esc(e.detalle)+'</td></tr>').join('');
+ document.querySelectorAll('#tt tr.click').forEach(tr=>tr.onclick=()=>openT(tr.dataset.id));
+}
+function openT(id){cur=S.talleres.find(t=>t.id===id);if(!cur)return;const t=cur;$('#derr').hidden=true;$('#dok').hidden=true;
+ $('#dtitle').textContent=t.nombre||'Taller';
+ $('#dbody').innerHTML='<div class="muted small mono">'+esc(t.id)+' · v'+esc(t.version)+' · desde '+fdate(t.creado)+'</div>'+(t.alerta?'<div class="alert bad">'+esc(t.alerta)+' <button type="button" id="clrA">Ya lo revisé</button></div>':'')+
+ '<div class="grid"><div><label>Nombre</label><input id="f_nombre" value="'+esc(t.nombre)+'"></div><div><label>Plan</label><select id="f_plan">'+Object.entries(S.planes).map(([k,p])=>'<option value="'+k+'"'+(k===t.plan?' selected':'')+'>'+esc(p.nombre)+' ('+money(p.precio)+')</option>').join('')+'</select></div>'+
+ '<div><label>Precio propio al mes ($)</label><input id="f_precio" type="number" min="0" step="0.01" placeholder="Del plan" value="'+(t.precio??'')+'"></div><div><label>Costo extra al mes ($)</label><input id="f_cextra" type="number" min="0" step="0.01" value="'+t.costoExtras+'"></div></div>'+
+ '<label style="margin-top:12px">Usuarios EXTRA además de los del plan</label><div class="grid">'+Object.keys(CAPN).map(k=>'<div><label>'+CAPN[k]+' (+)</label><input id="x_'+k+'" type="number" min="0" step="1" value="'+(t.extras[k]||0)+'"></div>').join('')+'</div>'+
+ '<p class="small muted">Total que paga: <b id="ptotal">'+money(t.precioEfectivo)+'</b>/mes · Topes: '+Object.keys(CAPN).map(k=>CAPN[k]+' '+t.caps[k]).join(' · ')+'</p>'+
+ '<div class="card" style="margin:10px 0 0;padding:12px"><b>Licencia</b> <span class="pill p-'+t.estado+'">'+(EST[t.estado]||t.estado)+'</span> · pagado hasta <b>'+fdate(t.pagadoHasta)+'</b> · '+t.pagos+' cobro(s)'+(t.enlace?'<div class="small muted" style="margin-top:4px">Enlace Wompi: <a href="'+esc(t.enlace)+'" target="_blank" rel="noopener" style="color:#8fb6ff">'+esc(t.enlace)+'</a> ('+money(t.wompiMonto)+')</div>':'')+
+ '<div class="grid" style="margin-top:6px"><div><label>Agregar días (pago a mano)</label><input id="f_dias" type="number" min="1" placeholder="Ej. 30"></div><div><label>Monto recibido ($)</label><input id="f_monto" type="number" min="0" step="0.01"></div><div><label>Estado</label><select id="f_estado"><option value="">(no cambiar)</option><option value="manual">Manual (yo controlo los días)</option><option value="nuevo">Sin manejar (la app usa su prueba/Soporte)</option><option value="suspendido">Suspender (bloquear)</option></select></div></div>'+
+ '<div class="row" style="margin-top:10px">'+(t.estado==='suscrito'?'<button type="button" class="danger" id="bcancel">Cancelar su suscripción</button>':'')+(t.vinculado?'<button type="button" id="brev" title="Si reinstalaron la app en otra PC">Permitir volver a vincular</button>':'<span class="small muted">Esperando que la app se vuelva a vincular…</span>')+'</div></div>'+
+ '<label>Notas</label><textarea id="f_notas" rows="2">'+esc(t.notas)+'</textarea>';
+ const upd=()=>{const P=S.planes[$('#f_plan').value];const base=$('#f_precio').value===''?P.precio:Number($('#f_precio').value);$('#ptotal').textContent=money(base+Number($('#f_cextra').value||0))};
+ ['#f_plan','#f_precio','#f_cextra'].forEach(s=>$(s).oninput=upd);
+ if($('#clrA'))$('#clrA').onclick=()=>save({limpiarAlerta:true});
+ if($('#bcancel'))$('#bcancel').onclick=async()=>{if($('#bcancel').dataset.sure!=='1'){$('#bcancel').dataset.sure='1';$('#bcancel').textContent='¿Seguro? Toque otra vez para cancelar';return}
+  try{await api('/talleres/'+encodeURIComponent(t.id)+'/cancelar',{method:'POST'});await load();openT(t.id);ok('Suscripción cancelada.')}catch(e){bad(e.message)}};
+ if($('#brev'))$('#brev').onclick=()=>save({revincular:true});
+ $('#dlg').showModal()}
+function ok(m){$('#dok').textContent=m;$('#dok').hidden=false}function bad(m){$('#derr').textContent=m;$('#derr').hidden=false}
+async function save(extra){$('#derr').hidden=true;$('#dok').hidden=true;const t=cur;
+ const body=extra||{nombre:$('#f_nombre').value,plan:$('#f_plan').value,precio:$('#f_precio').value===''?null:Number($('#f_precio').value),costoExtras:Number($('#f_cextra').value||0),notas:$('#f_notas').value,extras:Object.fromEntries(Object.keys(CAPN).map(k=>[k,Number($('#x_'+k).value||0)]))};
+ if(!extra){const d=Number($('#f_dias').value||0);if(d>0)body.agregarDias=d;const m=Number($('#f_monto').value||0);if(m>0)body.pagoManual={monto:m,nota:d>0?('+'+d+' días'):'Pago manual'};if($('#f_estado').value)body.estado=$('#f_estado').value}
+ try{const r=await api('/talleres/'+encodeURIComponent(t.id),{method:'PUT',body});await load();openT(t.id);ok(r.aviso||'Guardado. La app del taller lo recibe en su próxima conexión (máximo 1 hora).')}catch(e){bad(e.message)}}
+$('#dsave').onclick=()=>save();$('#dclose').onclick=()=>$('#dlg').close();
+$('#buscar').oninput=render;
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));['talleres','planes','pagos','eventos'].forEach(k=>$('#t-'+k).hidden=k!==tab)});
+$('#gplanes').onclick=async()=>{const planes={};document.querySelectorAll('#tp input').forEach(i=>{(planes[i.dataset.p]=planes[i.dataset.p]||{})[i.dataset.f]=Number(i.value)});
+ try{await api('/planes',{method:'PUT',body:{planes}});$('#pmsg').textContent='Guardado.';await load()}catch(e){$('#pmsg').textContent=e.message}};
+$('#revisar').onclick=async()=>{$('#revisar').disabled=true;try{await api('/revisar',{method:'POST'});await load()}catch(e){alertBox(e.message)}finally{$('#revisar').disabled=false}};
+function alertBox(m){$('#avisos').insertAdjacentHTML('afterbegin','<div class="alert bad">'+esc(m)+'</div>')}
+$('#salir').onclick=async()=>{await fetch('/admin/api/logout',{method:'POST',headers:{'x-panel':'1'}});show(false)};
+async function login(){$('#lerr').hidden=true;try{await api('/login',{method:'POST',body:{password:$('#pw').value}});$('#pw').value='';await load()}catch(e){$('#lerr').textContent=e.message;$('#lerr').hidden=false}}
+$('#lbtn').onclick=login;$('#pw').onkeydown=e=>{if(e.key==='Enter')login()};
+load().catch(()=>show(false));setInterval(()=>{if(!$('#app').hidden&&!$('#dlg').open)load().catch(()=>{})},60000);
+</script></body></html>`

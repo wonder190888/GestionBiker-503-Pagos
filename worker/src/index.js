@@ -1,0 +1,380 @@
+// ============================================================================
+// SERVICIO DE LICENCIAS DE GESTION BIKER +503 (Cloudflare Worker + D1)
+// ----------------------------------------------------------------------------
+// · Cada instalación de Gestion Biker se registra sola (installId + un secreto
+//   propio) y pide aquí su licencia FIRMADA (Ed25519). La app solo acepta
+//   licencias con esta firma: nadie puede inventarlas.
+// · El dueño (Carlos) maneja todo desde /admin: plan de cada taller, precio
+//   propio, usuarios extra y su costo, días manuales, suspender.
+// · Suscripción mensual: un enlace de pago RECURRENTE de Wompi por taller, con
+//   el monto de ese taller. Wompi guarda la tarjeta y cobra cada mes; aquí se
+//   revisa (cada hora y cuando llega el webhook) cuántos pagos lleva y se
+//   renueva la licencia. «Cancelar» desactiva el enlace y corta la licencia
+//   de inmediato (entra a los 7 días de aviso de la app).
+// ============================================================================
+import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, effectiveCaps, planFromEdition } from './plans.js'
+import { signLicense, sha256Hex, safeEqual, makeSession, checkSession } from './crypto.js'
+import { wompiConfigured, createRecurringLink, updateRecurringLink, disableRecurringLink, listSubscriptions, validWebhook } from './wompi.js'
+import { PANEL_HTML } from './panel.js'
+
+const DAY = 86400e3
+const MARGIN_DAYS = 3 // días de margen después de cada fecha de cobro
+const FIRST_CHARGE_WAIT_DAYS = 3 // al suscribirse, días de espera para el primer cobro
+const MANAGED = ['suscrito', 'cancelado', 'manual', 'suspendido']
+
+// ------------------------------- utilidades -------------------------------
+const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers } })
+const err = (status, error) => json({ error }, status)
+const nowIso = () => new Date().toISOString()
+const str = (v, max = 200) => String(v ?? '').trim().slice(0, max)
+const fx = env => env.__fetch || fetch
+
+export function addMonths(iso, n) {
+  const d = new Date(iso)
+  const day = d.getUTCDate()
+  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + n, 1, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()))
+  const last = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate()
+  t.setUTCDate(Math.min(day, last))
+  return t.toISOString()
+}
+const maxIso = (a, b) => (!a ? b : !b ? a : (Date.parse(a) >= Date.parse(b) ? a : b))
+
+async function plans(env) {
+  const row = await env.DB.prepare('SELECT valor FROM config WHERE clave = ?').bind('planes').first()
+  let saved = null
+  try { saved = row ? JSON.parse(row.valor) : null } catch {}
+  return normalizePlans(saved)
+}
+async function event(env, tallerId, tipo, detalle) {
+  await env.DB.prepare('INSERT INTO eventos (taller_id, tipo, detalle) VALUES (?, ?, ?)').bind(tallerId || '', tipo, String(detalle || '').slice(0, 1000)).run()
+}
+const getTaller = (env, id) => env.DB.prepare('SELECT * FROM talleres WHERE id = ?').bind(id).first()
+
+// --------------------------- licencia firmada ----------------------------
+/** Lo que la app debe hacer con su licencia. managed=false → la app sigue con su licencia local (prueba / Soporte). */
+async function licenseFor(env, t, P) {
+  const caps = effectiveCaps(t, P)
+  const plan = P[t.plan] || P.basico
+  const managed = MANAGED.includes(t.estado)
+  let hasta = t.pagado_hasta || null
+  if (t.estado === 'suspendido') hasta = nowIso()
+  const payload = {
+    v: 1, iid: t.id, managed, estado: t.estado, plan: t.plan, nivel: plan.nivel, caps,
+    hasta: managed ? hasta : null, precio: effectivePrice(t, P), emitida: nowIso(),
+  }
+  return { token: await signLicense(env, payload), payload }
+}
+
+function publicSubscription(t, P) {
+  const plan = P[t.plan] || P.basico
+  return {
+    estado: t.estado, plan: t.plan, planNombre: plan.nombre, precio: effectivePrice(t, P), caps: effectiveCaps(t, P),
+    pagadoHasta: t.pagado_hasta || null, pagos: t.pagos_contados || 0,
+    puedeSuscribirse: t.estado !== 'suspendido' && t.estado !== 'suscrito',
+    puedeCancelar: t.estado === 'suscrito',
+    enlace: t.estado !== 'suscrito' && t.wompi_enlace_url && t.estado !== 'cancelado' ? t.wompi_enlace_url : '',
+  }
+}
+
+// ------------------------- revisión de suscripciones ------------------------
+/** Lee en Wompi cuántos cobros lleva la suscripción del taller y renueva su licencia. */
+export async function refreshTaller(env, t) {
+  if (!t.wompi_enlace_id || !wompiConfigured(env)) return t
+  let subs
+  try { subs = await listSubscriptions(env, fx(env), t.wompi_enlace_id) } catch (e) {
+    await event(env, t.id, 'error_wompi', String(e.message || e)); return t
+  }
+  const now = nowIso()
+  if (!subs.length) { await env.DB.prepare('UPDATE talleres SET revisado = ? WHERE id = ?').bind(now, t.id).run(); return t }
+  subs.sort((a, b) => Date.parse(b.fechaCreacion || b.fechaInicio || 0) - Date.parse(a.fechaCreacion || a.fechaInicio || 0))
+  const s = subs[0]
+  const n = Math.max(0, Math.round(Number(s.pagosRealizados) || 0))
+  const inicio = s.fechaInicio || s.fechaCreacion || t.inicio_suscripcion || now
+  const monto = Number(s.monto ?? t.wompi_monto) || 0
+  const nuevos = n - (t.pagos_contados || 0)
+  let estado = t.estado
+  let alerta = t.alerta || ''
+  let hasta = t.pagado_hasta
+  if (t.estado === 'nuevo' || t.estado === 'manual') {
+    // Primera vez que aparece la tarjeta afiliada: queda suscrito.
+    estado = 'suscrito'
+    await event(env, t.id, 'suscrito', `Se suscribió en Wompi (${s.nombreSuscriptor || s.alias || 'cliente'}). Monto $${monto.toFixed(2)}.`)
+    if (n === 0) hasta = maxIso(hasta, new Date(Date.now() + FIRST_CHARGE_WAIT_DAYS * DAY).toISOString())
+  }
+  if (nuevos > 0) {
+    for (let k = (t.pagos_contados || 0) + 1; k <= n; k++) {
+      await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+        .bind(t.id, monto, 'wompi', `${s.id || ''}#${k}`, `Cobro mensual ${k} de la suscripción`).run()
+    }
+    if (t.estado === 'cancelado') {
+      alerta = `Wompi hizo ${nuevos} cobro(s) DESPUÉS de cancelar (${now.slice(0, 10)}). Revise en Wompi y reembolse si corresponde. Se dio el tiempo pagado.`
+      await event(env, t.id, 'alerta', alerta)
+    } else await event(env, t.id, 'pago', `${nuevos} cobro(s) nuevo(s) de $${monto.toFixed(2)}. Total de cobros: ${n}.`)
+    hasta = maxIso(hasta, new Date(Date.parse(addMonths(inicio, n)) + MARGIN_DAYS * DAY).toISOString())
+  }
+  await env.DB.prepare(`UPDATE talleres SET estado = ?, pagos_contados = ?, inicio_suscripcion = ?, wompi_suscripcion_id = ?, wompi_estado = ?,
+      pagado_hasta = ?, alerta = ?, revisado = ? WHERE id = ?`)
+    .bind(estado, Math.max(n, t.pagos_contados || 0), inicio, String(s.id || ''), Number.isFinite(Number(s.estado)) ? Number(s.estado) : null, hasta || null, alerta, now, t.id).run()
+  return getTaller(env, t.id)
+}
+
+export async function refreshAll(env) {
+  const { results } = await env.DB.prepare("SELECT * FROM talleres WHERE wompi_enlace_id <> '' AND estado IN ('nuevo','manual','suscrito','cancelado')").all()
+  for (const t of results || []) await refreshTaller(env, t)
+  return (results || []).length
+}
+
+// ------------------------------ API de la app ------------------------------
+async function appAuth(env, req) {
+  const h = req.headers.get('authorization') || ''
+  const m = h.match(/^Bearer\s+([\w-]{8,80}):([\w-]{20,200})$/)
+  if (!m) return null
+  const t = await getTaller(env, m[1])
+  if (!t || !t.secret_hash || !safeEqual(t.secret_hash, await sha256Hex(m[2]))) return null
+  return t
+}
+
+async function appRegister(env, req) {
+  const b = await req.json().catch(() => ({}))
+  const id = str(b.installId, 80), secret = str(b.secret, 200)
+  if (!/^[\w-]{8,80}$/.test(id) || !/^[\w-]{20,200}$/.test(secret)) return err(400, 'Datos de registro inválidos.')
+  const hash = await sha256Hex(secret)
+  const t = await getTaller(env, id)
+  const info = [str(b.nombre, 120), str(b.telefono, 40), str(b.email, 120), str(b.version, 30)]
+  if (!t) {
+    await env.DB.prepare('INSERT INTO talleres (id, nombre, telefono, email, version, plan, secret_hash, estado, visto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, ...info, planFromEdition(b.edition), hash, 'nuevo', nowIso()).run()
+    await event(env, id, 'registro', `Nueva instalación: ${info[0] || 'sin nombre'} (v${info[3]}).`)
+  } else if (!t.secret_hash) {
+    await env.DB.prepare('UPDATE talleres SET secret_hash = ?, nombre = COALESCE(NULLIF(?, \'\'), nombre), version = ?, visto = ? WHERE id = ?').bind(hash, info[0], info[3], nowIso(), id).run()
+    await event(env, id, 'revinculado', 'La instalación se volvió a vincular.')
+  } else if (!safeEqual(t.secret_hash, hash)) {
+    return err(409, 'Esta instalación ya está vinculada con otra clave. Pida a Soporte que la vuelva a vincular.')
+  }
+  return appSync(env, await getTaller(env, id), b)
+}
+
+async function appSync(env, t, b = {}) {
+  const info = { nombre: str(b.nombre, 120), telefono: str(b.telefono, 40), email: str(b.email, 120), version: str(b.version, 30) }
+  await env.DB.prepare(`UPDATE talleres SET nombre = COALESCE(NULLIF(?, ''), nombre), telefono = COALESCE(NULLIF(?, ''), telefono),
+      email = COALESCE(NULLIF(?, ''), email), version = COALESCE(NULLIF(?, ''), version), visto = ? WHERE id = ?`)
+    .bind(info.nombre, info.telefono, info.email, info.version, nowIso(), t.id).run()
+  // Si lleva más de una hora sin revisar Wompi, se revisa ahora.
+  if (t.wompi_enlace_id && (!t.revisado || Date.now() - Date.parse(t.revisado) > 3600e3)) t = await refreshTaller(env, t)
+  t = await getTaller(env, t.id)
+  const P = await plans(env)
+  const lic = await licenseFor(env, t, P)
+  return json({ license: lic.token, suscripcion: publicSubscription(t, P), pagosDisponibles: wompiConfigured(env) })
+}
+
+async function appSubscribe(env, t) {
+  if (!wompiConfigured(env)) return err(503, 'Los pagos en línea todavía no están configurados. Contacte a Soporte.')
+  if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
+  if (t.estado === 'suscrito') return err(409, 'Ya tiene una suscripción activa.')
+  const P = await plans(env)
+  const plan = P[t.plan] || P.basico
+  const monto = effectivePrice(t, P)
+  if (!(monto > 0)) return err(400, 'Su plan no tiene precio configurado. Contacte a Soporte.')
+  const nombre = `Gestion Biker ${plan.nombre} - ${t.nombre || 'Taller'}`
+  const descripcion = `Licencia mensual de Gestion Biker +503, plan ${plan.nombre}, para ${t.nombre || 'el taller'}. Se cobra automáticamente cada mes con la tarjeta registrada. Puede cancelar en cualquier momento desde la app (Configuración → Mi suscripción).`
+  let url = t.wompi_enlace_url, id = t.wompi_enlace_id
+  const reuse = id && t.estado === 'nuevo' && Math.abs((t.wompi_monto || 0) - monto) < 0.005
+  if (!reuse) {
+    // Enlace NUEVO para este taller con su monto (el anterior, si existía, queda sin uso).
+    if (id && t.estado === 'nuevo') { try { await disableRecurringLink(env, fx(env), id) } catch {} }
+    const dia = Math.min(28, new Date().getUTCDate())
+    const link = await createRecurringLink(env, fx(env), { nombre, monto, diaDePago: dia, descripcion })
+    id = link.id; url = link.url
+    await env.DB.prepare(`UPDATE talleres SET wompi_enlace_id = ?, wompi_enlace_url = ?, wompi_monto = ?, wompi_suscripcion_id = '', wompi_estado = NULL,
+        pagos_contados = 0, inicio_suscripcion = NULL, estado = CASE WHEN estado = 'cancelado' THEN 'nuevo' ELSE estado END WHERE id = ?`)
+      .bind(id, url, monto, t.id).run()
+    await event(env, t.id, 'enlace', `Enlace de suscripción creado por $${monto.toFixed(2)} al mes.`)
+  }
+  return json({ url, monto })
+}
+
+async function appCancel(env, t) {
+  if (t.estado !== 'suscrito') return err(409, 'No tiene una suscripción activa.')
+  if (t.wompi_enlace_id && wompiConfigured(env)) {
+    try { await disableRecurringLink(env, fx(env), t.wompi_enlace_id) } catch (e) {
+      await event(env, t.id, 'error_wompi', 'No se pudo desactivar en Wompi: ' + (e.message || e))
+      return err(502, 'No se pudo cancelar en Wompi en este momento. Intente de nuevo en unos minutos.')
+    }
+  }
+  const now = nowIso()
+  await env.DB.prepare("UPDATE talleres SET estado = 'cancelado', pagado_hasta = ? WHERE id = ?").bind(now, t.id).run()
+  await event(env, t.id, 'cancelado', 'El taller canceló su suscripción desde la app. Licencia cortada de inmediato.')
+  return appSync(env, await getTaller(env, t.id))
+}
+
+// ------------------------------ panel del dueño ------------------------------
+const COOKIE = 'gb_panel'
+function cookieOf(req, name) {
+  const m = (req.headers.get('cookie') || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'))
+  return m ? decodeURIComponent(m[1]) : ''
+}
+const loginFails = new Map()
+
+async function adminLogin(env, req) {
+  if (!env.ADMIN_PASSWORD) return err(503, 'Falta configurar ADMIN_PASSWORD.')
+  const ip = req.headers.get('cf-connecting-ip') || 'x'
+  const f = loginFails.get(ip)
+  if (f && f.n >= 8 && Date.now() - f.t < 15 * 60e3) return err(429, 'Demasiados intentos. Espere 15 minutos.')
+  const b = await req.json().catch(() => ({}))
+  if (!safeEqual(String(b.password || ''), String(env.ADMIN_PASSWORD))) {
+    loginFails.set(ip, { n: (f && Date.now() - f.t < 15 * 60e3 ? f.n : 0) + 1, t: Date.now() })
+    await new Promise(r => setTimeout(r, 600))
+    return err(401, 'Contraseña incorrecta.')
+  }
+  loginFails.delete(ip)
+  const s = await makeSession(env)
+  return json({ ok: true }, 200, { 'set-cookie': `${COOKIE}=${encodeURIComponent(s)}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` })
+}
+
+function tallerOut(t, P) {
+  let extras = {}
+  try { extras = normalizeExtras(JSON.parse(t.extras || '{}')) } catch { extras = normalizeExtras({}) }
+  return {
+    id: t.id, nombre: t.nombre, telefono: t.telefono, email: t.email, version: t.version, plan: t.plan,
+    precio: t.precio, costoExtras: t.costo_extras || 0, extras, precioEfectivo: effectivePrice(t, P), caps: effectiveCaps(t, P),
+    estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: t.pagos_contados || 0, enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
+    wompiEstado: t.wompi_estado, alerta: t.alerta || '', notas: t.notas || '', creado: t.creado, visto: t.visto, revisado: t.revisado,
+    vinculado: !!t.secret_hash,
+  }
+}
+
+async function adminState(env) {
+  const P = await plans(env)
+  const { results: ts } = await env.DB.prepare('SELECT * FROM talleres ORDER BY creado DESC').all()
+  const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
+  const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
+  return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso() })
+}
+
+async function adminUpdateTaller(env, id, req) {
+  const t = await getTaller(env, id)
+  if (!t) return err(404, 'Taller no encontrado.')
+  const b = await req.json().catch(() => ({}))
+  const P = await plans(env)
+  const sets = [], vals = [], notes = []
+  if (b.plan !== undefined) { if (!PLAN_KEYS.includes(b.plan)) return err(400, 'Plan inválido.'); sets.push('plan = ?'); vals.push(b.plan); notes.push(`plan ${b.plan}`) }
+  if (b.precio !== undefined) {
+    const v = b.precio === null || b.precio === '' ? null : Math.round(Number(b.precio) * 100) / 100
+    if (v !== null && !(v >= 0)) return err(400, 'Precio inválido.')
+    sets.push('precio = ?'); vals.push(v); notes.push(v === null ? 'precio del plan' : `precio $${v}`)
+  }
+  if (b.extras !== undefined) { sets.push('extras = ?'); vals.push(JSON.stringify(normalizeExtras(b.extras))); notes.push('usuarios extra') }
+  if (b.costoExtras !== undefined) { const v = Math.round(Number(b.costoExtras) * 100) / 100; if (!(v >= 0)) return err(400, 'Costo inválido.'); sets.push('costo_extras = ?'); vals.push(v); notes.push(`extras $${v}`) }
+  if (b.notas !== undefined) { sets.push('notas = ?'); vals.push(str(b.notas, 2000)) }
+  if (b.nombre !== undefined) { sets.push('nombre = ?'); vals.push(str(b.nombre, 120)) }
+  if (b.limpiarAlerta) { sets.push("alerta = ''") }
+  if (b.revincular) { sets.push("secret_hash = ''"); notes.push('permitir volver a vincular') }
+  if (b.estado !== undefined) {
+    if (!['nuevo', 'manual', 'suspendido'].includes(b.estado)) return err(400, 'Estado inválido.')
+    if (t.estado === 'suscrito' && b.estado !== 'suspendido') return err(409, 'El taller tiene una suscripción activa en Wompi: cancélela primero.')
+    if (t.estado === 'suscrito' && b.estado === 'suspendido' && t.wompi_enlace_id && wompiConfigured(env)) {
+      // Suspender también detiene los cobros.
+      try { await disableRecurringLink(env, fx(env), t.wompi_enlace_id) } catch (e) { return err(502, 'No se pudo detener el cobro en Wompi: ' + (e.message || e)) }
+    }
+    sets.push('estado = ?'); vals.push(b.estado); notes.push(`estado ${b.estado}`)
+  }
+  let hasta = t.pagado_hasta
+  if (b.pagadoHasta !== undefined) { hasta = b.pagadoHasta ? new Date(b.pagadoHasta + (String(b.pagadoHasta).length <= 10 ? 'T23:59:59Z' : '')).toISOString() : null; notes.push(`hasta ${hasta ? hasta.slice(0, 10) : '—'}`) }
+  if (b.agregarDias) {
+    const d = Math.round(Number(b.agregarDias))
+    if (!(d > 0 && d <= 3660)) return err(400, 'Días inválidos.')
+    const base = hasta && Date.parse(hasta) > Date.now() ? Date.parse(hasta) : Date.now()
+    hasta = new Date(base + d * DAY).toISOString(); notes.push(`+${d} días`)
+    if (t.estado === 'nuevo' && b.estado === undefined) { sets.push("estado = 'manual'") }
+  }
+  if (hasta !== t.pagado_hasta) { sets.push('pagado_hasta = ?'); vals.push(hasta) }
+  if (b.pagoManual && Number(b.pagoManual.monto) > 0) {
+    await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+      .bind(id, Math.round(Number(b.pagoManual.monto) * 100) / 100, 'manual', str(b.pagoManual.referencia, 80), str(b.pagoManual.nota, 300)).run()
+    notes.push(`pago manual $${Number(b.pagoManual.monto).toFixed(2)}`)
+  }
+  if (sets.length) await env.DB.prepare(`UPDATE talleres SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run()
+  let warn = ''
+  // Si cambió el precio y ya tiene enlace en Wompi, se actualiza el monto del enlace.
+  const after = await getTaller(env, id)
+  const nuevo = effectivePrice(after, P)
+  if (after.wompi_enlace_id && ['nuevo', 'suscrito'].includes(after.estado) && Math.abs((after.wompi_monto || 0) - nuevo) >= 0.005 && wompiConfigured(env)) {
+    try {
+      const plan = P[after.plan] || P.basico
+      await updateRecurringLink(env, fx(env), after.wompi_enlace_id, { nombre: `Gestion Biker ${plan.nombre} - ${after.nombre || 'Taller'}`, monto: nuevo })
+      await env.DB.prepare('UPDATE talleres SET wompi_monto = ? WHERE id = ?').bind(nuevo, id).run()
+      notes.push(`Wompi actualizado a $${nuevo.toFixed(2)}`)
+      if (after.estado === 'suscrito') warn = 'El monto se cambió en Wompi. Confirme en el panel de Wompi que el próximo cobro de este cliente ya sale con el monto nuevo.'
+    } catch (e) { warn = 'No se pudo cambiar el monto en Wompi: ' + (e.message || e) }
+  }
+  if (notes.length) await event(env, id, 'panel', 'Cambio desde el panel: ' + notes.join(', ') + '.')
+  return json({ ok: true, aviso: warn, taller: tallerOut(await getTaller(env, id), P) })
+}
+
+async function adminCancel(env, id) {
+  const t = await getTaller(env, id)
+  if (!t) return err(404, 'Taller no encontrado.')
+  return appCancel(env, t)
+}
+
+async function adminPlans(env, req) {
+  const b = await req.json().catch(() => ({}))
+  const P = normalizePlans(b.planes)
+  await env.DB.prepare('INSERT INTO config (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').bind('planes', JSON.stringify(P)).run()
+  await event(env, '', 'panel', 'Se cambiaron los precios/topes de los planes.')
+  return json({ ok: true, planes: P })
+}
+
+// --------------------------------- router ---------------------------------
+async function handle(req, env, ctx) {
+  const url = new URL(req.url)
+  const p = url.pathname.replace(/\/+$/, '') || '/'
+  const M = req.method
+  try {
+    if (p === '/' && M === 'GET') return new Response('Gestion Biker +503 · servicio de licencias', { headers: { 'content-type': 'text/plain; charset=utf-8' } })
+    // Parte PÚBLICA de la firma (la lleva Gestion Biker para comprobar licencias).
+    if (p === '/v1/public-key' && M === 'GET') return json({ publicKey: String(env.LICENSE_PUBLIC_KEY || '') })
+    // App de los talleres
+    if (p === '/v1/register' && M === 'POST') return appRegister(env, req)
+    if (p.startsWith('/v1/')) {
+      const t = await appAuth(env, req)
+      if (!t) return err(401, 'Instalación no vinculada.')
+      if (p === '/v1/sync' && M === 'POST') return appSync(env, t, await req.json().catch(() => ({})))
+      if (p === '/v1/subscribe' && M === 'POST') return appSubscribe(env, t)
+      if (p === '/v1/cancel' && M === 'POST') return appCancel(env, t)
+      return err(404, 'No encontrado.')
+    }
+    // Wompi
+    if (p === '/wompi/webhook' && M === 'POST') {
+      const raw = await req.text()
+      const ok = await validWebhook(env, raw, req.headers.get('wompi_hash') || req.headers.get('wompi-hash'))
+      if (!ok) { await event(env, '', 'webhook_invalido', 'Llegó un aviso con firma inválida (ignorado).'); return err(401, 'firma inválida') }
+      const job = refreshAll(env).catch(() => {})
+      if (ctx && ctx.waitUntil) ctx.waitUntil(job); else await job
+      return json({ ok: true })
+    }
+    // Panel
+    if (p === '/admin' && M === 'GET') return new Response(PANEL_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer' } })
+    if (p === '/admin/api/login' && M === 'POST') return adminLogin(env, req)
+    if (p === '/admin/api/logout' && M === 'POST') return json({ ok: true }, 200, { 'set-cookie': `${COOKIE}=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0` })
+    if (p.startsWith('/admin/api/')) {
+      if (!(await checkSession(env, cookieOf(req, COOKIE)))) return err(401, 'Inicie sesión.')
+      if (req.headers.get('x-panel') !== '1') return err(403, 'Petición no permitida.')
+      if (p === '/admin/api/estado' && M === 'GET') return adminState(env)
+      if (p === '/admin/api/planes' && M === 'PUT') return adminPlans(env, req)
+      if (p === '/admin/api/revisar' && M === 'POST') { const n = await refreshAll(env); return json({ ok: true, revisados: n }) }
+      const m = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})(\/cancelar)?$/)
+      if (m && M === 'PUT' && !m[2]) return adminUpdateTaller(env, m[1], req)
+      if (m && M === 'POST' && m[2]) return adminCancel(env, m[1])
+      return err(404, 'No encontrado.')
+    }
+    return err(404, 'No encontrado.')
+  } catch (e) {
+    return err(500, String((e && e.message) || e))
+  }
+}
+
+export default {
+  fetch: handle,
+  async scheduled(_event, env, ctx) { ctx.waitUntil(refreshAll(env)) },
+}

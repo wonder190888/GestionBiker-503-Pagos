@@ -1,0 +1,88 @@
+// Cliente mínimo de la API de Wompi El Salvador (https://docs.wompi.sv).
+// Autenticación: client_credentials en id.wompi.sv con App ID + API Secret (audience wompi_api).
+// Las claves solo existen como secretos del Worker; nunca llegan a la PC de un taller.
+
+const TOKEN_URL = 'https://id.wompi.sv/connect/token'
+const API = 'https://api.wompi.sv'
+let tokenCache = { value: '', exp: 0, app: '' }
+
+export function wompiConfigured(env) {
+  return !!(String(env.WOMPI_APP_ID || '').trim() && String(env.WOMPI_API_SECRET || '').trim())
+}
+
+async function token(env, fetchImpl) {
+  const app = String(env.WOMPI_APP_ID || '').trim()
+  if (tokenCache.value && tokenCache.app === app && tokenCache.exp > Date.now() + 60e3) return tokenCache.value
+  const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: app, client_secret: String(env.WOMPI_API_SECRET || '').trim(), audience: 'wompi_api' })
+  const r = await fetchImpl(TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body })
+  if (!r.ok) throw new Error(`Wompi rechazó las credenciales (HTTP ${r.status}). Revise el App ID y el API Secret.`)
+  const j = await r.json()
+  if (!j.access_token) throw new Error('Wompi no entregó el token de acceso.')
+  tokenCache = { value: j.access_token, exp: Date.now() + (Number(j.expires_in) || 3600) * 1000, app }
+  return j.access_token
+}
+
+async function call(env, fetchImpl, method, path, body) {
+  const t = await token(env, fetchImpl)
+  const r = await fetchImpl(API + path, {
+    method,
+    headers: { authorization: 'Bearer ' + t, accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const text = await r.text()
+  let data = null
+  try { data = text ? JSON.parse(text) : null } catch { data = text }
+  if (!r.ok) {
+    const msg = data && typeof data === 'object' ? (data.mensajes || data.message || data.title || JSON.stringify(data)) : String(text).slice(0, 200)
+    throw new Error(`Wompi ${method} ${path} → HTTP ${r.status}: ${Array.isArray(msg) ? msg.join('; ') : msg}`)
+  }
+  return data
+}
+
+/** Crea el enlace de suscripción mensual de UN taller, con su monto. */
+export async function createRecurringLink(env, fetchImpl, { nombre, monto, diaDePago, descripcion }) {
+  const out = await call(env, fetchImpl, 'POST', '/EnlacePagoRecurrente', {
+    nombre: String(nombre).slice(0, 200),
+    monto: Math.round(Number(monto) * 100) / 100,
+    diaDePago: Math.max(1, Math.min(28, Math.round(Number(diaDePago) || 1))),
+    idAplicativo: String(env.WOMPI_APP_ID || '').trim(),
+    descripcionProducto: String(descripcion || '').slice(0, 3000),
+  })
+  const id = out && (out.idEnlace ?? out.id)
+  const url = out && (out.urlEnlace || out.urlEnlaceLargo || out.urlCortaSuscribirse || out.urlLargaSuscribirse)
+  if (!id || !url) throw new Error('Wompi no devolvió el enlace de suscripción.')
+  return { id: String(id), url: String(url) }
+}
+
+/** Cambia el monto/nombre de un enlace de suscripción existente. */
+export async function updateRecurringLink(env, fetchImpl, id, { nombre, monto, diaDePago, descripcion }) {
+  return call(env, fetchImpl, 'PUT', '/EnlacePagoRecurrente/' + encodeURIComponent(id), {
+    nombre: String(nombre).slice(0, 200),
+    monto: Math.round(Number(monto) * 100) / 100,
+    ...(diaDePago ? { diaDePago: Math.max(1, Math.min(28, Math.round(Number(diaDePago)))) } : {}),
+    idAplicativo: String(env.WOMPI_APP_ID || '').trim(),
+    ...(descripcion ? { descripcionProducto: String(descripcion).slice(0, 3000) } : {}),
+  })
+}
+
+/** Desactiva el enlace: Wompi deja de aceptar/cobrar esa suscripción. */
+export async function disableRecurringLink(env, fetchImpl, id) {
+  return call(env, fetchImpl, 'POST', '/EnlacePagoRecurrente/' + encodeURIComponent(id))
+}
+
+/** Suscripciones de un enlace (cada una trae pagosRealizados, estado, fechaInicio, monto…). */
+export async function listSubscriptions(env, fetchImpl, id) {
+  const data = await call(env, fetchImpl, 'GET', '/EnlacePagoRecurrente/' + encodeURIComponent(id) + '/suscripciones?PaginaActual=1&SuscripcionesPorPagina=50')
+  const arr = Array.isArray(data) ? data : (data && (data.data || data.items || data.resultado || data.suscripciones)) || []
+  return Array.isArray(arr) ? arr : []
+}
+
+/** El webhook trae el encabezado wompi_hash = HMAC-SHA256(cuerpo crudo, API Secret) en hexadecimal. */
+export async function validWebhook(env, rawBody, header) {
+  const secret = String(env.WOMPI_API_SECRET || '').trim()
+  if (!secret || !header) return false
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const sig = await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(rawBody))
+  const hex = [...new Uint8Array(sig)].map(x => x.toString(16).padStart(2, '0')).join('')
+  return hex === String(header).trim().toLowerCase()
+}
