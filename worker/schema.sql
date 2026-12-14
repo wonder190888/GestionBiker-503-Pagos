@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS talleres (
   revisado TEXT
 );
 
+-- Opciones que Soporte cambia DENTRO de la app (PLUS de WhatsApp, asistente, dispositivos,
+-- roles). Tabla aparte para no tener que alterar «talleres».
+CREATE TABLE IF NOT EXISTS taller_opciones (
+  taller_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL DEFAULT '{}',
+  actualizado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
 CREATE TABLE IF NOT EXISTS pagos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   taller_id TEXT NOT NULL,

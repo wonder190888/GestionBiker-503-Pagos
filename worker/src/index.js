@@ -50,6 +50,8 @@ async function event(env, tallerId, tipo, detalle) {
   await env.DB.prepare('INSERT INTO eventos (taller_id, tipo, detalle) VALUES (?, ?, ?)').bind(tallerId || '', tipo, String(detalle || '').slice(0, 1000)).run()
 }
 const getTaller = (env, id) => env.DB.prepare('SELECT * FROM talleres WHERE id = ?').bind(id).first()
+const getTallerPanel = (env, id) => env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id WHERE t.id = ?').bind(id).first()
+const OPC_BOOL = ['whatsappPlus', 'asistente'], OPC_NUM = ['dispositivos', 'rolesExtra', 'rolesPropios']
 
 // --------------------------- licencia firmada ----------------------------
 /** Lo que la app debe hacer con su licencia. managed=false → la app sigue con su licencia local (prueba / Soporte). */
@@ -292,6 +294,36 @@ async function appSupportChange(env, t, req) {
       .bind(t.id, Math.round(Number(b.pago.monto) * 100) / 100, 'manual', str(b.pago.referencia, 80), ('Soporte (en la app): ' + str(b.pago.nota, 250)).slice(0, 300)).run()
     notes.push(`pago $${Number(b.pago.monto).toFixed(2)}`)
   }
+  if (b.opciones && typeof b.opciones === 'object') {
+    let cur = {}
+    try { cur = JSON.parse((await env.DB.prepare('SELECT data FROM taller_opciones WHERE taller_id = ?').bind(t.id).first())?.data || '{}') } catch { cur = {} }
+    const nx = { ...cur }
+    for (const k of OPC_BOOL) if (typeof b.opciones[k] === 'boolean' && nx[k] !== b.opciones[k]) { nx[k] = b.opciones[k]; notes.push(`${k === 'asistente' ? 'asistente Biker' : 'PLUS de estados de WhatsApp'} ${b.opciones[k] ? 'activado' : 'desactivado'}`) }
+    for (const k of OPC_NUM) {
+      const v = b.opciones[k]
+      if (v === undefined || v === null) continue
+      const n = Math.max(0, Math.min(999, Math.round(Number(v) || 0)))
+      if (nx[k] !== n) { nx[k] = n; notes.push(`${{ dispositivos: 'dispositivos por usuario', rolesExtra: 'tope de roles extra', rolesPropios: 'roles propios' }[k]} ${n}`) }
+    }
+    if (JSON.stringify(nx) !== JSON.stringify(cur)) await env.DB.prepare(`INSERT INTO taller_opciones (taller_id, data, actualizado) VALUES (?, ?, ?)
+        ON CONFLICT(taller_id) DO UPDATE SET data = excluded.data, actualizado = excluded.actualizado`).bind(t.id, JSON.stringify(nx), nowIso()).run()
+  }
+  for (const e of Array.isArray(b.pagosEditados) ? b.pagosEditados.slice(0, 50) : []) {
+    const ref = str(e && e.referencia, 80)
+    if (!ref) continue
+    const s2 = [], v2 = []
+    if (e.monto !== undefined && Number(e.monto) >= 0) { s2.push('monto = ?'); v2.push(Math.round(Number(e.monto) * 100) / 100) }
+    if (e.nota !== undefined) { s2.push('nota = ?'); v2.push(('Soporte (en la app): ' + str(e.nota, 250)).slice(0, 300)) }
+    if (!s2.length) continue
+    const r = await env.DB.prepare(`UPDATE pagos SET ${s2.join(', ')} WHERE taller_id = ? AND fuente = 'manual' AND referencia = ?`).bind(...v2, t.id, ref).run()
+    if (r && r.meta && r.meta.changes) notes.push(`nota de pago ${ref} editada`)
+  }
+  for (const x of Array.isArray(b.pagosBorrados) ? b.pagosBorrados.slice(0, 50) : []) {
+    const ref = str(x, 80)
+    if (!ref) continue
+    const r = await env.DB.prepare("DELETE FROM pagos WHERE taller_id = ? AND fuente = 'manual' AND referencia = ?").bind(t.id, ref).run()
+    if (r && r.meta && r.meta.changes) notes.push(`nota de pago ${ref} eliminada`)
+  }
   if (sets.length) await env.DB.prepare(`UPDATE talleres SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, t.id).run()
   if (notes.length) await event(env, t.id, 'soporte_app', 'Soporte (en la app): ' + notes.join(', ') + '.')
   return appSync(env, await getTaller(env, t.id))
@@ -330,12 +362,13 @@ function tallerOut(t, P) {
     estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: t.pagos_contados || 0, enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
     wompiEstado: t.wompi_estado, alerta: t.alerta || '', notas: t.notas || '', creado: t.creado, visto: t.visto, revisado: t.revisado,
     vinculado: !!t.secret_hash,
+    opciones: (() => { try { return JSON.parse(t.opciones_data || '{}') } catch { return {} } })(), opcionesFecha: t.opciones_fecha || null,
   }
 }
 
 async function adminState(env) {
   const P = await plans(env)
-  const { results: ts } = await env.DB.prepare('SELECT * FROM talleres ORDER BY creado DESC').all()
+  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
   return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ...(await adminEmpresas(env)) })
@@ -398,7 +431,7 @@ async function adminUpdateTaller(env, id, req) {
     } catch (e) { warn = 'No se pudo cambiar el monto en Wompi: ' + (e.message || e) }
   }
   if (notes.length) await event(env, id, 'panel', 'Cambio desde el panel: ' + notes.join(', ') + '.')
-  return json({ ok: true, aviso: warn, taller: tallerOut(await getTaller(env, id), P) })
+  return json({ ok: true, aviso: warn, taller: tallerOut(await getTallerPanel(env, id), P) })
 }
 
 async function adminCancel(env, id) {
