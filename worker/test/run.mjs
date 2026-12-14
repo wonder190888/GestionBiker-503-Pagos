@@ -191,6 +191,8 @@ W.subs[String(n0)] = [{ id: 'S9', fechaCreacion: new Date().toISOString(), fecha
 db.prepare("UPDATE talleres SET revisado = NULL").run()
 await call('POST', '/v1/sync', {}, AUTH2)
 r = await call('POST', '/v1/sync', {}, AUTH2)
+ok(!r.body.planes.some(x => x.key === 'empresarial'), 'v2: a una app vieja (sin «precio a convenir») no se le muestra el Empresarial')
+r = await call('POST', '/v1/sync', { version: '61.48.4' }, AUTH2)
 const emp = r.body.planes.find(x => x.key === 'empresarial')
 ok(emp.precio === null && emp.cotizar === true, 'v2: el plan Empresarial llega SIN precio (cotizar)')
 ok((await call('POST', '/v1/change-plan', { plan: 'empresarial' }, AUTH2)).status === 403, 'v2: el taller no puede pasarse solo a Empresarial')

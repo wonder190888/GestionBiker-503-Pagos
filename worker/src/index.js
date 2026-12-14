@@ -187,8 +187,12 @@ async function appSync(env, t, b = {}) {
 
 /** Los 4 planes con el precio que pagaría ESTE taller (su precio propio solo vale para el plan que le asignó el dueño).
  *  v2: el Empresarial NO lleva precio (precio null + cotizar) salvo para el taller que ya lo tiene asignado. */
+const verNum = v => String(v || '').split('.').map(n => parseInt(n, 10) || 0).reduce((a, n, i) => a + n * [1e6, 1e3, 1][i] || a, 0)
 function plansFor(t, P) {
-  return PLAN_KEYS.map(k => {
+  // Versiones de la app anteriores a 61.48.4 no saben mostrar «precio a convenir» (verían $0.00):
+  // a esas no se les manda el Empresarial, salvo al taller que ya lo tiene.
+  const vieja = verNum(t.version) < verNum('61.48.4')
+  return PLAN_KEYS.filter(k => !(vieja && k === 'empresarial' && t.plan !== 'empresarial')).map(k => {
     const x = { ...t, plan: k, precio: k === t.plan ? t.precio : null }
     const cotizar = k === 'empresarial' && t.plan !== 'empresarial'
     return { key: k, nombre: P[k].nombre, nivel: P[k].nivel, precio: cotizar ? null : effectivePrice(x, P), cotizar, caps: effectiveCaps(x, P), actual: k === t.plan }
