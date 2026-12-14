@@ -15,7 +15,16 @@ async function token(env, fetchImpl) {
   if (tokenCache.value && tokenCache.app === app && tokenCache.exp > Date.now() + 60e3) return tokenCache.value
   const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: app, client_secret: String(env.WOMPI_API_SECRET || '').trim(), audience: 'wompi_api' })
   const r = await fetchImpl(TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body })
-  if (!r.ok) throw new Error(`Wompi rechazó las credenciales (HTTP ${r.status}). Revise el App ID y el API Secret.`)
+  if (!r.ok) {
+    // Motivo que da Wompi (no incluye las claves): invalid_client = App ID o secreto incorrectos;
+    // unauthorized_client / invalid_scope = el aplicativo no tiene habilitada la API.
+    let motivo = ''
+    try { const e = await r.json(); motivo = [e.error, e.error_description].filter(Boolean).join(': ').slice(0, 160) } catch {}
+    const pista = /invalid_client/.test(motivo) ? ' El App ID o el API Secret no coinciden con un aplicativo de Wompi.'
+      : /unauthorized_client|invalid_scope|audience/.test(motivo) ? ' El aplicativo existe, pero no tiene habilitada la API (revise en el panel de Wompi que sea un aplicativo de integración por API).'
+      : ' Revise el App ID y el API Secret.'
+    throw new Error(`Wompi rechazó las credenciales (HTTP ${r.status}${motivo ? ', ' + motivo : ''}).${pista} (App ID usado: …${app.slice(-4)})`)
+  }
   const j = await r.json()
   if (!j.access_token) throw new Error('Wompi no entregó el token de acceso.')
   tokenCache = { value: j.access_token, exp: Date.now() + (Number(j.expires_in) || 3600) * 1000, app }
