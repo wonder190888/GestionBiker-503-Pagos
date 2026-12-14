@@ -16,7 +16,10 @@ import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, e
 import { signLicense, sha256Hex, safeEqual, makeSession, checkSession } from './crypto.js'
 import { wompiConfigured, createRecurringLink, updateRecurringLink, disableRecurringLink, listSubscriptions, validWebhook } from './wompi.js'
 import { PANEL_HTML } from './panel.js'
-import { appEmpresa, syncPush, syncPull, adminEmpresas, adminEmpresaAction, empresaInfo } from './empresas.js'
+import { appEmpresa, syncPush, syncPull, adminEmpresas, adminEmpresaAction, empresaInfo, cobertura, guardarNombreSucursal, empresaDe } from './empresas.js'
+
+// El plan Empresarial NO se contrata solo: el precio se acuerda según las sucursales.
+export const COTIZAR_MSG = 'El plan Empresarial tiene precio personalizado según el número de sucursales. Solicite su cotización a Soporte y nosotros lo activamos.'
 
 const DAY = 86400e3
 const MARGIN_DAYS = 3 // días de margen después de cada fecha de cobro
@@ -55,27 +58,34 @@ const OPC_BOOL = ['whatsappPlus', 'asistente'], OPC_NUM = ['dispositivos', 'role
 
 // --------------------------- licencia firmada ----------------------------
 /** Lo que la app debe hacer con su licencia. managed=false → la app sigue con su licencia local (prueba / Soporte). */
-async function licenseFor(env, t, P) {
+async function licenseFor(env, t, P, cob) {
   const caps = effectiveCaps(t, P)
   const plan = P[t.plan] || P.basico
-  const managed = MANAGED.includes(t.estado)
-  let hasta = t.pagado_hasta || null
-  if (t.estado === 'suspendido') hasta = nowIso()
+  // v2: si la empresa paga en UN SOLO PAGO, esta sucursal vence cuando vence la casa matriz.
+  const m = cob && cob.matriz
+  const fuente = m && t.estado !== 'suspendido' ? m : t
+  const managed = MANAGED.includes(fuente.estado)
+  let hasta = fuente.pagado_hasta || null
+  if (t.estado === 'suspendido' || fuente.estado === 'suspendido') hasta = nowIso()
   const payload = {
-    v: 1, iid: t.id, managed, estado: t.estado, plan: t.plan, nivel: plan.nivel, caps,
-    hasta: managed ? hasta : null, precio: effectivePrice(t, P), emitida: nowIso(),
+    v: 1, iid: t.id, managed, estado: fuente.estado, plan: t.plan, nivel: plan.nivel, caps,
+    hasta: managed ? hasta : null, precio: m ? 0 : effectivePrice(t, P), emitida: nowIso(),
   }
   return { token: await signLicense(env, payload), payload }
 }
 
-function publicSubscription(t, P) {
+function publicSubscription(t, P, cob) {
   const plan = P[t.plan] || P.basico
+  const m = cob && cob.matriz
   return {
-    estado: t.estado, plan: t.plan, planNombre: plan.nombre, precio: effectivePrice(t, P), caps: effectiveCaps(t, P),
-    pagadoHasta: t.pagado_hasta || null, pagos: t.pagos_contados || 0,
-    puedeSuscribirse: t.estado !== 'suspendido' && t.estado !== 'suscrito',
-    puedeCancelar: t.estado === 'suscrito',
-    enlace: t.estado !== 'suscrito' && t.wompi_enlace_url && t.estado !== 'cancelado' ? t.wompi_enlace_url : '',
+    estado: m ? m.estado : t.estado, plan: t.plan, planNombre: plan.nombre, precio: m ? 0 : effectivePrice(t, P), caps: effectiveCaps(t, P),
+    pagadoHasta: (m ? m.pagado_hasta : t.pagado_hasta) || null, pagos: t.pagos_contados || 0,
+    puedeSuscribirse: !m && t.estado !== 'suspendido' && t.estado !== 'suscrito',
+    puedeCancelar: !m && t.estado === 'suscrito',
+    enlace: !m && t.estado !== 'suscrito' && t.wompi_enlace_url && t.estado !== 'cancelado' ? t.wompi_enlace_url : '',
+    // v2: forma de pago de la empresa y si esta sucursal la paga la casa matriz.
+    formaPago: cob ? cob.cond.formaPago : null,
+    pagadaPorMatriz: !!m, matriz: m ? (m.nombre || 'Casa matriz') : '',
   }
 }
 
@@ -159,6 +169,7 @@ async function appRegister(env, req) {
 
 async function appSync(env, t, b = {}) {
   const info = { nombre: str(b.nombre, 120), telefono: str(b.telefono, 40), email: str(b.email, 120), version: str(b.version, 30) }
+  if (b.sucursal) await guardarNombreSucursal(env, t.id, b.sucursal) // v2: nombre propio de la sucursal
   await env.DB.prepare(`UPDATE talleres SET nombre = COALESCE(NULLIF(?, ''), nombre), telefono = COALESCE(NULLIF(?, ''), telefono),
       email = COALESCE(NULLIF(?, ''), email), version = COALESCE(NULLIF(?, ''), version), visto = ? WHERE id = ?`)
     .bind(info.nombre, info.telefono, info.email, info.version, nowIso(), t.id).run()
@@ -166,16 +177,21 @@ async function appSync(env, t, b = {}) {
   if (t.wompi_enlace_id && (!t.revisado || Date.now() - Date.parse(t.revisado) > 3600e3)) t = await refreshTaller(env, t)
   t = await getTaller(env, t.id)
   const P = await plans(env)
-  const lic = await licenseFor(env, t, P)
+  const cob = await cobertura(env, t.id)
+  const lic = await licenseFor(env, t, P, cob)
   const emp = await empresaInfo(env, t)
-  return json({ license: lic.token, suscripcion: publicSubscription(t, P), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env), empresa: emp.empresa ? { id: emp.empresa.id, nombre: emp.empresa.nombre } : null })
+  return json({ license: lic.token, suscripcion: publicSubscription(t, P, cob), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env),
+    empresa: emp.empresa ? { id: emp.empresa.id, nombre: emp.empresa.nombre, formaPago: emp.empresa.formaPago, maxSucursales: emp.empresa.maxSucursales } : null,
+    sucursal: emp.miSucursal })
 }
 
-/** Los 4 planes con el precio que pagaría ESTE taller (su precio propio solo vale para el plan que le asignó el dueño). */
+/** Los 4 planes con el precio que pagaría ESTE taller (su precio propio solo vale para el plan que le asignó el dueño).
+ *  v2: el Empresarial NO lleva precio (precio null + cotizar) salvo para el taller que ya lo tiene asignado. */
 function plansFor(t, P) {
   return PLAN_KEYS.map(k => {
     const x = { ...t, plan: k, precio: k === t.plan ? t.precio : null }
-    return { key: k, nombre: P[k].nombre, nivel: P[k].nivel, precio: effectivePrice(x, P), caps: effectiveCaps(x, P), actual: k === t.plan }
+    const cotizar = k === 'empresarial' && t.plan !== 'empresarial'
+    return { key: k, nombre: P[k].nombre, nivel: P[k].nivel, precio: cotizar ? null : effectivePrice(x, P), cotizar, caps: effectiveCaps(x, P), actual: k === t.plan }
   })
 }
 
@@ -194,6 +210,9 @@ async function appSubscribe(env, t, req) {
   if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
   if (t.estado === 'suscrito') return err(409, 'Ya tiene una suscripción activa. Use «Cambiar de plan».')
   const b = req ? await req.json().catch(() => ({})) : {}
+  if (b.plan === 'empresarial' && t.plan !== 'empresarial') return err(403, COTIZAR_MSG)
+  const cob = await cobertura(env, t.id)
+  if (cob && cob.matriz) return err(409, `Esta sucursal está incluida en el pago de la casa matriz (${cob.matriz.nombre || 'casa matriz'}). No necesita suscribirse aparte.`)
   if (b.plan) { try { t = await switchPlan(env, t, String(b.plan), 'El taller, al suscribirse') } catch (e) { return err(e.status || 400, e.message) } }
   const P = await plans(env)
   const plan = P[t.plan] || P.basico
@@ -224,6 +243,8 @@ async function appChangePlan(env, t, req) {
   if (!PLAN_KEYS.includes(plan)) return err(400, 'Plan inválido.')
   if (plan === t.plan) return err(409, 'Ya está en ese plan.')
   if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
+  if (plan === 'empresarial') return err(403, COTIZAR_MSG)
+  if (t.plan === 'empresarial' && (await empresaDe(env, t.id))) return err(409, 'Este taller es sucursal de una empresa. Para bajar de plan contacte a Soporte (sus datos no se pierden).')
   const before = t
   t = await switchPlan(env, t, plan, 'El taller desde la app')
   if (before.estado === 'suscrito' && t.wompi_enlace_id && wompiConfigured(env)) {
@@ -410,6 +431,14 @@ async function adminUpdateTaller(env, id, req) {
     hasta = new Date(base + d * DAY).toISOString(); notes.push(`+${d} días`)
     if (t.estado === 'nuevo' && b.estado === undefined) { sets.push("estado = 'manual'") }
   }
+  if (b.agregarMeses) {
+    // v2: el cliente paga uno o VARIOS meses por adelantado (siempre mensual).
+    const n = Math.round(Number(b.agregarMeses))
+    if (!(n > 0 && n <= 36)) return err(400, 'Meses inválidos (1 a 36).')
+    const base = hasta && Date.parse(hasta) > Date.now() ? hasta : nowIso()
+    hasta = addMonths(base, n); notes.push(`+${n} mes(es) pagado(s)`)
+    if (t.estado === 'nuevo' && b.estado === undefined && !sets.includes("estado = 'manual'")) { sets.push("estado = 'manual'") }
+  }
   if (hasta !== t.pagado_hasta) { sets.push('pagado_hasta = ?'); vals.push(hasta) }
   if (b.pagoManual && Number(b.pagoManual.monto) > 0) {
     await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
@@ -434,6 +463,53 @@ async function adminUpdateTaller(env, id, req) {
   return json({ ok: true, aviso: warn, taller: tallerOut(await getTallerPanel(env, id), P) })
 }
 
+/**
+ * v2: TALLER DUPLICADO (p. ej. la app se volvió a registrar con otra identidad después de
+ * restaurar un respaldo o reinstalar). Se pasa TODO lo del duplicado al taller que sigue en uso
+ * —cobros, historial, días pagados, suscripción de Wompi y su lugar en la empresa— y luego se
+ * borra el duplicado. No se pierde ningún dato.
+ */
+async function adminMergeTaller(env, fromId, req) {
+  const b = await req.json().catch(() => ({}))
+  const toId = str(b.destino, 80)
+  if (!toId || toId === fromId) return err(400, 'Elija el taller que sigue en uso.')
+  const a = await getTaller(env, fromId), d = await getTaller(env, toId)
+  if (!a || !d) return err(404, 'Taller no encontrado.')
+  if (a.wompi_enlace_id && d.wompi_enlace_id && a.estado === 'suscrito' && d.estado === 'suscrito') return err(409, 'Los dos tienen una suscripción activa en Wompi: cancele primero la que sobra.')
+  const sets = [], vals = []
+  const hasta = maxIso(a.pagado_hasta, d.pagado_hasta)
+  if (hasta !== d.pagado_hasta) { sets.push('pagado_hasta = ?'); vals.push(hasta) }
+  if (a.wompi_enlace_id && (!d.wompi_enlace_id || (a.estado === 'suscrito' && d.estado !== 'suscrito'))) {
+    // La suscripción de Wompi pasa al taller en uso (sigue cobrando igual, sin que el cliente haga nada).
+    for (const k of ['wompi_enlace_id', 'wompi_enlace_url', 'wompi_monto', 'wompi_suscripcion_id', 'wompi_estado', 'pagos_contados', 'inicio_suscripcion', 'estado']) { sets.push(k + ' = ?'); vals.push(a[k]) }
+  } else if (['manual', 'suscrito'].includes(a.estado) && d.estado === 'nuevo') { sets.push('estado = ?'); vals.push('manual') }
+  if (a.notas) { sets.push('notas = ?'); vals.push(str([d.notas, a.notas].filter(Boolean).join('\n'), 2000)) }
+  if (a.alerta && !d.alerta) { sets.push('alerta = ?'); vals.push(a.alerta) }
+  if (sets.length) await env.DB.prepare(`UPDATE talleres SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, toId).run()
+  await env.DB.prepare('UPDATE pagos SET taller_id = ? WHERE taller_id = ?').bind(toId, fromId).run()
+  await env.DB.prepare('UPDATE eventos SET taller_id = ? WHERE taller_id = ?').bind(toId, fromId).run()
+  // Empresa: si el duplicado era sucursal y el que sigue no, ocupa su lugar (mismo código y nombre).
+  const sa = await env.DB.prepare('SELECT * FROM sucursales WHERE taller_id = ?').bind(fromId).first()
+  const sd = await env.DB.prepare('SELECT * FROM sucursales WHERE taller_id = ?').bind(toId).first()
+  if (sa && !sd) {
+    await env.DB.prepare('UPDATE sucursales SET taller_id = ? WHERE taller_id = ?').bind(toId, fromId).run()
+    const da = await env.DB.prepare('SELECT * FROM sucursal_datos WHERE taller_id = ?').bind(fromId).first()
+    const dd = await env.DB.prepare('SELECT * FROM sucursal_datos WHERE taller_id = ?').bind(toId).first()
+    if (da) await env.DB.prepare(`INSERT INTO sucursal_datos (taller_id, nombre, codigo, direccion, telefono) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(taller_id) DO UPDATE SET codigo = excluded.codigo, nombre = CASE WHEN sucursal_datos.nombre = '' THEN excluded.nombre ELSE sucursal_datos.nombre END`)
+      .bind(toId, (dd && dd.nombre) || da.nombre, da.codigo, da.direccion, da.telefono).run()
+  } else if (sa) await env.DB.prepare('DELETE FROM sucursales WHERE taller_id = ?').bind(fromId).run()
+  await env.DB.prepare('UPDATE empresas SET matriz_id = ? WHERE matriz_id = ?').bind(toId, fromId).run()
+  await env.DB.prepare('UPDATE sync_registros SET origen = ? WHERE origen = ?').bind(toId, fromId).run()
+  await env.DB.prepare('UPDATE solicitudes SET taller_id = ? WHERE taller_id = ?').bind(toId, fromId).run()
+  await env.DB.prepare('DELETE FROM sucursal_datos WHERE taller_id = ?').bind(fromId).run()
+  if (!(await env.DB.prepare('SELECT 1 FROM taller_opciones WHERE taller_id = ?').bind(toId).first())) await env.DB.prepare('UPDATE taller_opciones SET taller_id = ? WHERE taller_id = ?').bind(toId, fromId).run()
+  await env.DB.prepare('DELETE FROM taller_opciones WHERE taller_id = ?').bind(fromId).run()
+  await env.DB.prepare('DELETE FROM talleres WHERE id = ?').bind(fromId).run()
+  await event(env, toId, 'panel', `Panel: se unió el taller duplicado «${a.nombre || fromId}» (${fromId}, plan ${a.plan}) en este. Se pasaron sus cobros, historial y días pagados; se conserva el plan ${d.plan}.`)
+  return json({ ok: true })
+}
+
 async function adminCancel(env, id) {
   const t = await getTaller(env, id)
   if (!t) return err(404, 'Taller no encontrado.')
@@ -450,6 +526,11 @@ async function adminPlans(env, req) {
 
 // --------------------------------- router ---------------------------------
 async function handle(req, env, ctx) {
+  // v2: «return await» para que los errores de las rutas (p. ej. límite de sucursales) lleguen como mensaje y no como caída.
+  try { return await route(req, env, ctx) } catch (e) { return err((e && e.status) || 500, String((e && e.message) || e)) }
+}
+
+async function route(req, env, ctx) {
   const url = new URL(req.url)
   const p = url.pathname.replace(/\/+$/, '') || '/'
   const M = req.method
@@ -469,7 +550,7 @@ async function handle(req, env, ctx) {
       if (p === '/v1/support-change' && M === 'POST') return appSupportChange(env, t, req)
       // Empresas con sucursales (plan Empresarial)
       const helpers = { event, json, err }
-      const me = p.match(/^\/v1\/empresa(?:\/(crear|codigo|unirse))?$/)
+      const me = p.match(/^\/v1\/empresa(?:\/(crear|codigo|unirse|sucursal))?$/)
       if (me && M === 'POST') return appEmpresa(env, t, me[1] || 'estado', req, helpers)
       if (p === '/v1/sync/push' && M === 'POST') return syncPush(env, t, req, helpers)
       if (p === '/v1/sync/pull' && M === 'POST') return syncPull(env, t, req, helpers)
@@ -498,11 +579,13 @@ async function handle(req, env, ctx) {
       const m = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})(\/cancelar)?$/)
       if (m && M === 'PUT' && !m[2]) return adminUpdateTaller(env, m[1], req)
       if (m && M === 'POST' && m[2]) return adminCancel(env, m[1])
+      const mu = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/unir$/)
+      if (mu && M === 'POST') return adminMergeTaller(env, mu[1], req)
       return err(404, 'No encontrado.')
     }
     return err(404, 'No encontrado.')
   } catch (e) {
-    return err(500, String((e && e.message) || e))
+    return err((e && e.status) || 500, String((e && e.message) || e))
   }
 }
 

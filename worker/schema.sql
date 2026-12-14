@@ -104,3 +104,22 @@ CREATE TABLE IF NOT EXISTS sync_registros (
   PRIMARY KEY (empresa_id, tipo, id)
 );
 CREATE INDEX IF NOT EXISTS sync_seq ON sync_registros(empresa_id, seq);
+
+-- ===================== v2: condiciones de cada empresa y datos de sucursal =====================
+-- Lo que el dueño acordó con cada empresa del plan Empresarial (el precio NO se publica).
+CREATE TABLE IF NOT EXISTS empresa_condiciones (
+  empresa_id TEXT PRIMARY KEY,
+  max_sucursales INTEGER,                      -- NULL = sin límite definido todavía
+  forma_pago TEXT NOT NULL DEFAULT 'sucursal', -- sucursal (cada una paga la suya) | unico (la casa matriz paga todas)
+  precio_base REAL NOT NULL DEFAULT 0,         -- lo que paga la empresa al mes además de las sucursales
+  precio_sucursal REAL NOT NULL DEFAULT 0,     -- lo que paga al mes cada sucursal
+  actualizado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+-- Nombre propio de cada sucursal (aparte del nombre de la empresa) y su código dentro de la empresa.
+CREATE TABLE IF NOT EXISTS sucursal_datos (
+  taller_id TEXT PRIMARY KEY,
+  nombre TEXT NOT NULL DEFAULT '',
+  codigo TEXT NOT NULL DEFAULT '',
+  direccion TEXT NOT NULL DEFAULT '',
+  telefono TEXT NOT NULL DEFAULT ''
+);

@@ -190,10 +190,15 @@ ok(st.talleres[0].plan === 'intermedio' && st.talleres[0].precio === null, 'el p
 W.subs[String(n0)] = [{ id: 'S9', fechaCreacion: new Date().toISOString(), fechaInicio: new Date().toISOString(), monto: 25, pagosRealizados: 1, estado: 1 }]
 db.prepare("UPDATE talleres SET revisado = NULL").run()
 await call('POST', '/v1/sync', {}, AUTH2)
-r = await call('POST', '/v1/change-plan', { plan: 'empresarial' }, AUTH2)
-ok(r.status === 200 && W.links[String(n0)].monto === 45 && decode(r.body.license).p.nivel === 4, 'suscrito: cambia a Empresarial y Wompi pasa a $45')
+r = await call('POST', '/v1/sync', {}, AUTH2)
+const emp = r.body.planes.find(x => x.key === 'empresarial')
+ok(emp.precio === null && emp.cotizar === true, 'v2: el plan Empresarial llega SIN precio (cotizar)')
+ok((await call('POST', '/v1/change-plan', { plan: 'empresarial' }, AUTH2)).status === 403, 'v2: el taller no puede pasarse solo a Empresarial')
+ok([403, 409].includes((await call('POST', '/v1/subscribe', { plan: 'empresarial' }, AUTH2)).status) && (await admin('GET', '/estado')).body.talleres[0].plan !== 'empresarial', 'v2: tampoco suscribirse solo al Empresarial')
+r = await call('POST', '/v1/change-plan', { plan: 'profesional' }, AUTH2)
+ok(r.status === 200 && W.links[String(n0)].monto === 40 && decode(r.body.license).p.nivel === 3, 'suscrito: cambia a Profesional y Wompi pasa a $40')
 st = (await admin('GET', '/estado')).body
-ok(/Empresarial/.test(st.talleres[0].alerta), 'el dueño recibe aviso para confirmar el monto en Wompi')
+ok(/Profesional/.test(st.talleres[0].alerta) && st.talleres.length === 1, 'el dueño recibe aviso y NO se crea otro taller')
 // 12) Planes
 r = await admin('PUT', '/planes', { planes: { empresarial: { precio: 55 } } })
 ok(r.body.planes.empresarial.precio === 55 && r.body.planes.basico.precio === 15, 'el dueño cambia el precio de un plan')
@@ -209,15 +214,18 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   const IID2 = 'inst-taller-0002', S2 = 'e'.repeat(40), B = { authorization: `Bearer ${IID2}:${S2}` }
   await call('POST', '/v1/register', { installId: IID2, secret: S2, nombre: 'Sucursal Centro', edition: 'basica' })
   await admin('PUT', '/talleres/' + IID, { plan: 'intermedio' })
-  ok((await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo' }, A)).status === 403, 'crear empresa exige plan Empresarial')
+  ok((await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo', sucursal: 'Sucursal Opico' }, A)).status === 403, 'crear empresa exige plan Empresarial')
   await admin('PUT', '/talleres/' + IID, { plan: 'empresarial' })
-  r = await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo' }, A)
+  ok((await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo', sucursal: ' ' }, A)).status === 400, 'v2: crear empresa pide el nombre de la sucursal')
+  r = await call('POST', '/v1/empresa/crear', { nombre: 'Motos Rayo', sucursal: 'Sucursal Opico' }, A)
   const codigo = r.body.codigo
   ok(r.status === 200 && r.body.empresa.esMatriz && /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{2}$/.test(codigo), 'la casa matriz crea la empresa y recibe su código')
+  ok(r.body.miSucursal.nombre === 'Sucursal Opico' && r.body.miSucursal.codigo === 'SUC-01', 'v2: la matriz queda como «Sucursal Opico» (SUC-01)')
   ok((await call('POST', '/v1/empresa/unirse', { codigo }, B)).status === 403, 'unirse exige plan Empresarial')
   await admin('PUT', '/talleres/' + IID2, { plan: 'empresarial' })
-  ok((await call('POST', '/v1/empresa/unirse', { codigo: 'XXXX-XXXX-XX' }, B)).status === 404, 'código falso rechazado')
-  r = await call('POST', '/v1/empresa/unirse', { codigo }, B)
+  ok((await call('POST', '/v1/empresa/unirse', { codigo: 'XXXX-XXXX-XX', sucursal: 'Sucursal Santa Ana' }, B)).status === 404, 'código falso rechazado')
+  ok((await call('POST', '/v1/empresa/unirse', { codigo, sucursal: '' }, B)).status === 400, 'v2: unirse pide el nombre de la sucursal')
+  r = await call('POST', '/v1/empresa/unirse', { codigo, sucursal: 'Sucursal Santa Ana' }, B)
   ok(r.body.empresa === null && r.body.solicitud && r.body.solicitud.estado === 'pendiente', 'con el código queda pendiente de aprobación')
   ok((await call('POST', '/v1/sync/push', { cambios: [] }, B)).status === 409, 'sin aprobar no comparte datos')
   st = (await admin('GET', '/estado')).body
@@ -225,17 +233,61 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   await admin('POST', '/solicitudes/' + st.solicitudes[0].id, { aprobar: true })
   r = await call('POST', '/v1/empresa', {}, B)
   ok(r.body.empresa && r.body.sucursales.length === 2, 'aprobada: ya es sucursal')
+  ok(r.body.miSucursal.nombre === 'Sucursal Santa Ana' && r.body.miSucursal.codigo === 'SUC-02', 'v2: la nueva sucursal tiene su nombre y SUC-02')
   const t1 = '2026-12-01T10:00:00.000Z', t2 = '2026-12-02T10:00:00.000Z'
   await call('POST', '/v1/sync/push', { cambios: [{ tipo: 'cliente', id: 'cli_aaaaaaaa', data: { firstName1: 'Juan', phone: '7000' }, actualizado: t1 }] }, A)
   r = await call('POST', '/v1/sync/pull', { desde: 0 }, B)
-  ok(r.body.cambios.length === 1 && r.body.cambios[0].data.firstName1 === 'Juan' && r.body.cambios[0].sucursal === 'Taller El Rayo', 'la sucursal recibe el cliente de la otra')
+  ok(r.body.cambios.length === 1 && r.body.cambios[0].data.firstName1 === 'Juan' && r.body.cambios[0].sucursal === 'Sucursal Opico', 'la sucursal recibe el cliente de la otra')
   ok((await call('POST', '/v1/sync/pull', { desde: 0 }, A)).body.cambios.length === 0, 'nadie recibe de vuelta sus propios cambios')
   await call('POST', '/v1/sync/push', { cambios: [{ tipo: 'cliente', id: 'cli_aaaaaaaa', data: { firstName1: 'Juan Carlos', phone: '7000' }, actualizado: t2 }] }, B)
   await call('POST', '/v1/sync/push', { cambios: [{ tipo: 'cliente', id: 'cli_aaaaaaaa', data: { firstName1: 'VIEJO' }, actualizado: t1 }] }, A)
   r = await call('POST', '/v1/sync/pull', { desde: 0 }, A)
   ok(r.body.cambios.length === 1 && r.body.cambios[0].data.firstName1 === 'Juan Carlos', 'gana el cambio más reciente')
-  await admin('DELETE', '/empresas/' + st.empresas[0].id + '/talleres/' + IID2)
+  // ---- v2: límite de sucursales, forma de pago y pago de varios meses ----
+  const EID = st.empresas[0].id
+  const IID3 = 'inst-taller-0003', S3 = 'f'.repeat(40), C = { authorization: `Bearer ${IID3}:${S3}` }
+  await call('POST', '/v1/register', { installId: IID3, secret: S3, nombre: 'Tercera', edition: 'basica' })
+  await admin('PUT', '/talleres/' + IID3, { plan: 'empresarial' })
+  ok((await admin('PUT', '/empresas/' + EID, { condiciones: { maxSucursales: 1 } })).status === 409, 'v2: el límite no puede ser menor que las sucursales que ya tiene')
+  await admin('PUT', '/empresas/' + EID, { autoAprobar: true, condiciones: { maxSucursales: 2, formaPago: 'unico', precioBase: 30, precioSucursal: 20 } })
+  const cod2 = (await call('POST', '/v1/empresa/codigo', {}, A)).body.codigo
+  r = await call('POST', '/v1/empresa/unirse', { codigo: cod2, sucursal: 'Sucursal San Miguel' }, C)
+  ok(r.status === 409 && /límite de sucursales/.test(r.body.error), 'v2: con el límite lleno no entra otra sucursal')
+  ok((await admin('POST', '/empresas/' + EID + '/talleres/' + IID3, {})).status === 409, 'v2: el panel tampoco la agrega pasando el límite')
+  await admin('PUT', '/empresas/' + EID, { condiciones: { maxSucursales: 3 } })
+  r = await call('POST', '/v1/empresa/unirse', { codigo: cod2, sucursal: 'Sucursal San Miguel' }, C)
+  ok(r.status === 200 && r.body.miSucursal.codigo === 'SUC-03', 'v2: al ampliar el límite entra (SUC-03)')
+  ok((await admin('PUT', '/empresas/' + EID + '/talleres/' + IID3, { codigo: 'SUC-01' })).status === 409, 'v2: no se repite el código de sucursal')
+  // Un solo pago: la casa matriz paga 3 meses por adelantado y las sucursales vencen con ella.
+  await admin('PUT', '/talleres/' + IID, { estado: 'nuevo' }).catch(() => {})
+  db.prepare("UPDATE talleres SET estado = 'nuevo', pagado_hasta = NULL, wompi_enlace_id = '' WHERE id = ?").run(IID)
+  r = await admin('PUT', '/talleres/' + IID, { agregarMeses: 3, pagoManual: { monto: 210, nota: '3 meses' } })
+  const h = r.body.taller.pagadoHasta
+  ok(r.body.taller.estado === 'manual' && Math.abs(Date.parse(h) - Date.parse(addMonths(new Date().toISOString(), 3))) < 5000, 'v2: pagar 3 meses corre el vencimiento 3 meses')
+  L = decode((await call('POST', '/v1/sync', {}, C)).body.license)
+  ok(L.p.managed && L.p.hasta === h && L.p.precio === 0, 'v2: un solo pago → la sucursal vence junto con la casa matriz')
+  r = await call('POST', '/v1/sync', {}, C)
+  ok(r.body.suscripcion.pagadaPorMatriz && !r.body.suscripcion.puedeSuscribirse, 'v2: la sucursal ve que la paga la matriz y no se suscribe aparte')
+  ok((await call('POST', '/v1/subscribe', {}, C)).status === 409, 'v2: la sucursal cubierta no puede abrir otro cobro')
+  await admin('PUT', '/empresas/' + EID, { condiciones: { formaPago: 'sucursal' } })
+  L = decode((await call('POST', '/v1/sync', {}, C)).body.license)
+  ok(!L.p.managed || L.p.hasta !== h, 'v2: pago por sucursal → cada una con su propio vencimiento')
+  await admin('DELETE', '/empresas/' + EID + '/talleres/' + IID2)
   ok((await call('POST', '/v1/sync/pull', { desde: 0 }, B)).status === 409, 'al separarla deja de compartir')
+
+  // ---- v2: taller duplicado (la app se registró de nuevo con otra identidad) ----
+  const IID4 = 'inst-taller-0004', S4 = 'g'.repeat(40)
+  await call('POST', '/v1/register', { installId: IID4, secret: S4, nombre: 'Sucursal San Miguel', edition: 'empresarial' })
+  const antes = (await admin('GET', '/estado')).body
+  const pagosC = antes.pagos.filter(p => p.taller_id === IID3).length
+  await admin('PUT', '/talleres/' + IID3, { agregarMeses: 2, pagoManual: { monto: 40 } })
+  r = await admin('POST', '/talleres/' + IID3 + '/unir', { destino: IID4 })
+  st = (await admin('GET', '/estado')).body
+  const nuevo = st.talleres.find(t => t.id === IID4)
+  ok(r.status === 200 && !st.talleres.some(t => t.id === IID3), 'v2: el duplicado desaparece del panel')
+  ok(st.pagos.filter(p => p.taller_id === IID4).length === pagosC + 1 && nuevo.pagadoHasta && Date.parse(nuevo.pagadoHasta) > Date.now() + 50 * 86400e3, 'v2: sus cobros y días pagados pasan al que sigue en uso')
+  const e2 = st.empresas.find(e => e.id === EID)
+  ok(e2.sucursales.some(x => x.id === IID4 && x.codigo === 'SUC-03' && x.sucursal === 'Sucursal San Miguel'), 'v2: ocupa su lugar en la empresa con el mismo código')
 }
 ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cortos: 31 ene + 1 mes = 28 feb')
 console.log(fails ? `FALLARON ${fails}` : 'LICENCIAS OK')
