@@ -86,7 +86,9 @@ export async function appEmpresa(env, t, accion, req, { event, json, err }) {
   return err(404, 'No encontrado.')
 }
 
-/** Subir cambios: [{ tipo, id, data, actualizado, borrado }]. Gana el más reciente. */
+/** Subir cambios: [{ tipo, id, data, actualizado, borrado }]. Gana el más reciente.
+ *  Con la MISMA fecha solo puede corregir su registro la sucursal que lo subió (p. ej. para
+ *  agregar el código del cliente, v61.48.2 de Gestion Biker); las demás no lo pisan. */
 export async function syncPush(env, t, req, { json, err }) {
   const e = await empresaDe(env, t.id)
   if (!e) return err(409, 'Este taller no pertenece a una empresa.')
@@ -103,7 +105,8 @@ export async function syncPush(env, t, req, { json, err }) {
     const r = await env.DB.prepare(`INSERT INTO sync_registros (empresa_id, tipo, id, origen, data, actualizado, borrado, seq)
         VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM sync_registros WHERE empresa_id = ?))
         ON CONFLICT(empresa_id, tipo, id) DO UPDATE SET origen = excluded.origen, data = excluded.data, actualizado = excluded.actualizado,
-          borrado = excluded.borrado, seq = excluded.seq WHERE excluded.actualizado > sync_registros.actualizado`)
+          borrado = excluded.borrado, seq = excluded.seq WHERE excluded.actualizado > sync_registros.actualizado
+          OR (excluded.actualizado = sync_registros.actualizado AND excluded.origen = sync_registros.origen AND excluded.data <> sync_registros.data)`)
       .bind(e.id, tipo, id, t.id, data, act.toISOString(), c.borrado ? 1 : 0, e.id).run()
     if (r && r.meta && r.meta.changes) aplicados++
   }
