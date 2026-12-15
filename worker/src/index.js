@@ -398,12 +398,23 @@ function tallerOut(t, P) {
   }
 }
 
+// Última versión publicada del escritorio (la misma que usa la actualización automática). Caché 10 min.
+let ultimaVer = { v: '', at: 0 }
+async function ultimaVersionPublicada() {
+  if (ultimaVer.v && Date.now() - ultimaVer.at < 10 * 60_000) return ultimaVer.v
+  try {
+    const r = await fetch('https://api.github.com/repos/wonder190888/gestionbiker-releases/releases/latest', { headers: { 'User-Agent': 'GestionBiker-Licencias', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(5000) })
+    if (r.ok) { const j = await r.json(); const v = String(j.tag_name || '').replace(/^v/i, ''); if (v) ultimaVer = { v, at: Date.now() } }
+  } catch {}
+  return ultimaVer.v
+}
+
 async function adminState(env) {
   const P = await plans(env)
   const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
-  return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ...(await adminEmpresas(env)) })
+  return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ultimaVersion: await ultimaVersionPublicada(), ...(await adminEmpresas(env)) })
 }
 
 async function adminUpdateTaller(env, id, req) {
