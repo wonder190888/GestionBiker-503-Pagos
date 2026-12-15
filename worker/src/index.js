@@ -537,6 +537,9 @@ async function adminDeleteTaller(env, id) {
   const t = await getTaller(env, id)
   if (!t) return err(404, 'Taller no encontrado.')
   if (t.estado === 'suscrito') return err(409, 'Tiene una suscripción activa en Wompi: primero toque «Cancelar su suscripción».')
+  // No borrar talleres que siguen usando la app (se conectaron en los últimos 30 días).
+  const dias = t.visto ? (Date.now() - new Date(t.visto).getTime()) / 86400000 : 999
+  if (dias < 30) return err(409, `Este taller se conectó hace ${dias < 1 ? 'menos de un día' : Math.floor(dias) + ' día(s)'}: sigue usando la app. Solo se pueden eliminar talleres que no se conectan desde hace 30 días (pruebas, instalaciones viejas).`)
   const np = await env.DB.prepare('SELECT COUNT(*) AS n FROM pagos WHERE taller_id = ?').bind(id).first()
   if (np && np.n > 0) return err(409, `Tiene ${np.n} cobro(s) registrado(s). Si es un duplicado, use «Unir» para pasar sus cobros al taller correcto.`)
   const suc = await env.DB.prepare('SELECT * FROM sucursales WHERE taller_id = ?').bind(id).first()

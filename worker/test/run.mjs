@@ -294,6 +294,8 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   const IID5 = 'inst-taller-0005'
   await call('POST', '/v1/register', { installId: IID5, secret: 'h'.repeat(40), nombre: 'Taller QA', edition: 'profesional' })
   ok((await admin('DELETE', '/talleres/' + IID4)).status === 409, 'eliminar: no deja borrar un taller con cobros')
+  ok((await admin('DELETE', '/talleres/' + IID5)).status === 409, 'eliminar: no deja borrar un taller que se conectó hace poco')
+  db.prepare("UPDATE talleres SET visto = ? WHERE id = ?").run(new Date(Date.now() - 40 * 86400000).toISOString(), IID5)
   r = await admin('DELETE', '/talleres/' + IID5)
   st = (await admin('GET', '/estado')).body
   ok(r.status === 200 && !st.talleres.some(t => t.id === IID5), 'eliminar: el taller de prueba desaparece del panel')
