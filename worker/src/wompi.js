@@ -6,6 +6,19 @@ const TOKEN_URL = 'https://id.wompi.sv/connect/token'
 const API = 'https://api.wompi.sv'
 let tokenCache = { value: '', exp: 0, app: '' }
 
+// Gestion Biker espera 15 s en total: cada llamada a Wompi tiene su propio límite para que,
+// si Wompi tarda, el taller vea QUÉ parte tardó en vez de «This operation was aborted».
+async function conLimite(fetchImpl, url, init, ms, que) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), ms)
+  const t0 = Date.now()
+  try { return await fetchImpl(url, { ...init, signal: ctrl.signal }) }
+  catch (e) {
+    if (ctrl.signal.aborted) throw new Error(`Wompi no respondió a tiempo al ${que} (esperamos ${Math.round((Date.now() - t0) / 1000)} s). Intente de nuevo en unos minutos; si se repite, Wompi puede estar caído o el aplicativo bloqueado.`)
+    throw new Error(`No se pudo conectar con Wompi al ${que}: ${String(e && e.message || e).slice(0, 120)}`)
+  } finally { clearTimeout(timer) }
+}
+
 export function wompiConfigured(env) {
   return !!(String(env.WOMPI_APP_ID || '').trim() && String(env.WOMPI_API_SECRET || '').trim())
 }
@@ -14,7 +27,7 @@ async function token(env, fetchImpl) {
   const app = String(env.WOMPI_APP_ID || '').trim()
   if (tokenCache.value && tokenCache.app === app && tokenCache.exp > Date.now() + 60e3) return tokenCache.value
   const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: app, client_secret: String(env.WOMPI_API_SECRET || '').trim(), audience: 'wompi_api' })
-  const r = await fetchImpl(TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body })
+  const r = await conLimite(fetchImpl, TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body }, 6000, 'pedir el permiso de acceso (token)')
   if (!r.ok) {
     // Motivo que da Wompi (no incluye las claves): invalid_client = App ID o secreto incorrectos;
     // unauthorized_client / invalid_scope = el aplicativo no tiene habilitada la API.
@@ -33,11 +46,11 @@ async function token(env, fetchImpl) {
 
 async function call(env, fetchImpl, method, path, body) {
   const t = await token(env, fetchImpl)
-  const r = await fetchImpl(API + path, {
+  const r = await conLimite(fetchImpl, API + path, {
     method,
     headers: { authorization: 'Bearer ' + t, accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
-  })
+  }, 7000, `${method === 'POST' ? 'crear' : method === 'PUT' ? 'actualizar' : 'consultar'} el enlace de pago`)
   const text = await r.text()
   let data = null
   try { data = text ? JSON.parse(text) : null } catch { data = text }
