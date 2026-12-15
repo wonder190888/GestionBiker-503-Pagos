@@ -101,12 +101,19 @@ export async function refreshTaller(env, t) {
   if (!subs.length) { await env.DB.prepare('UPDATE talleres SET revisado = ? WHERE id = ?').bind(now, t.id).run(); return t }
   subs.sort((a, b) => Date.parse(b.fechaCreacion || b.fechaInicio || 0) - Date.parse(a.fechaCreacion || a.fechaInicio || 0))
   const s = subs[0]
-  const n = Math.max(0, Math.round(Number(s.pagosRealizados) || 0))
+  // Se cuentan los cobros de TODAS las suscripciones del enlace: si el cliente se suscribió
+  // dos veces (p. ej. la página de Wompi se envió dos veces), ningún cobro queda sin registrar.
+  const n = subs.reduce((acc, x) => acc + Math.max(0, Math.round(Number(x.pagosRealizados) || 0)), 0)
+  const dobles = subs.filter(x => !/cancel|inactiv|desactiv/i.test(String(x.estadoDescripcion || x.estadoNombre || '')) && Number(x.estado) !== 0).length
   const inicio = s.fechaInicio || s.fechaCreacion || t.inicio_suscripcion || now
   const monto = Number(s.monto ?? t.wompi_monto) || 0
   const nuevos = n - (t.pagos_contados || 0)
   let estado = t.estado
   let alerta = t.alerta || ''
+  if (subs.length > 1 && dobles > 1 && !/suscripciones en Wompi/.test(alerta)) {
+    alerta = `Este taller tiene ${subs.length} suscripciones en Wompi al mismo enlace (posible DOBLE COBRO). Cancele en Wompi las que sobran y deje una sola.`
+    await event(env, t.id, 'alerta', alerta)
+  }
   let hasta = t.pagado_hasta
   if (t.estado === 'nuevo' || t.estado === 'manual') {
     // Primera vez que aparece la tarjeta afiliada: queda suscrito.
