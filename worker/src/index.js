@@ -236,7 +236,8 @@ async function appSubscribe(env, t, req) {
   if (!reuse) {
     // Enlace NUEVO para este taller con su monto (el anterior, si existía, queda sin uso).
     if (id && t.estado === 'nuevo') { try { await disableRecurringLink(env, fx(env), id) } catch {} }
-    const dia = Math.min(28, new Date().getUTCDate())
+    // Día de pago según la fecha de El Salvador (UTC-6): quien se suscribe de noche no queda con el día siguiente.
+    const dia = Math.min(28, new Date(Date.now() - 6 * 3600_000).getUTCDate())
     const link = await createRecurringLink(env, fx(env), { nombre, monto, diaDePago: dia, descripcion })
     id = link.id; url = link.url
     await env.DB.prepare(`UPDATE talleres SET wompi_enlace_id = ?, wompi_enlace_url = ?, wompi_monto = ?, wompi_suscripcion_id = '', wompi_estado = NULL,
