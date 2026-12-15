@@ -521,6 +521,33 @@ async function adminMergeTaller(env, fromId, req) {
   return json({ ok: true })
 }
 
+/** Panel: borra un taller que sobra (pruebas, duplicados, instalaciones viejas). Nunca uno con suscripción activa o con cobros. */
+async function adminDeleteTaller(env, id) {
+  const t = await getTaller(env, id)
+  if (!t) return err(404, 'Taller no encontrado.')
+  if (t.estado === 'suscrito') return err(409, 'Tiene una suscripción activa en Wompi: primero toque «Cancelar su suscripción».')
+  const np = await env.DB.prepare('SELECT COUNT(*) AS n FROM pagos WHERE taller_id = ?').bind(id).first()
+  if (np && np.n > 0) return err(409, `Tiene ${np.n} cobro(s) registrado(s). Si es un duplicado, use «Unir» para pasar sus cobros al taller correcto.`)
+  const suc = await env.DB.prepare('SELECT * FROM sucursales WHERE taller_id = ?').bind(id).first()
+  if (suc) {
+    const emp = await env.DB.prepare('SELECT * FROM empresas WHERE id = ?').bind(suc.empresa_id).first()
+    if (emp && emp.matriz_id === id) {
+      const otra = await env.DB.prepare('SELECT taller_id FROM sucursales WHERE empresa_id = ? AND taller_id <> ? ORDER BY unido LIMIT 1').bind(emp.id, id).first()
+      if (otra) {
+        await env.DB.prepare('UPDATE empresas SET matriz_id = ? WHERE id = ?').bind(otra.taller_id, emp.id).run()
+        await event(env, otra.taller_id, 'panel', `Panel: ahora es la casa matriz de la empresa (se eliminó «${t.nombre || id}»).`)
+      } else {
+        for (const q of ['DELETE FROM sync_registros WHERE empresa_id = ?', 'DELETE FROM invitaciones WHERE empresa_id = ?', 'DELETE FROM empresa_condiciones WHERE empresa_id = ?', 'DELETE FROM empresas WHERE id = ?'])
+          await env.DB.prepare(q).bind(emp.id).run().catch(() => {})
+      }
+    }
+    await env.DB.prepare('DELETE FROM sucursales WHERE taller_id = ?').bind(id).run()
+  }
+  for (const q of ['DELETE FROM sucursal_datos WHERE taller_id = ?', 'DELETE FROM solicitudes WHERE taller_id = ?', 'DELETE FROM taller_opciones WHERE taller_id = ?', 'DELETE FROM eventos WHERE taller_id = ?', 'DELETE FROM talleres WHERE id = ?'])
+    await env.DB.prepare(q).bind(id).run()
+  return json({ ok: true })
+}
+
 async function adminCancel(env, id) {
   const t = await getTaller(env, id)
   if (!t) return err(404, 'Taller no encontrado.')
@@ -590,6 +617,7 @@ async function route(req, env, ctx) {
       const m = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})(\/cancelar)?$/)
       if (m && M === 'PUT' && !m[2]) return adminUpdateTaller(env, m[1], req)
       if (m && M === 'POST' && m[2]) return adminCancel(env, m[1])
+      if (m && M === 'DELETE' && !m[2]) return adminDeleteTaller(env, m[1])
       const mu = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/unir$/)
       if (mu && M === 'POST') return adminMergeTaller(env, mu[1], req)
       return err(404, 'No encontrado.')
