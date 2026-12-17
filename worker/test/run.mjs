@@ -201,6 +201,16 @@ r = await call('POST', '/v1/change-plan', { plan: 'profesional' }, AUTH2)
 ok(r.status === 200 && W.links[String(n0)].monto === 40 && decode(r.body.license).p.nivel === 3, 'suscrito: cambia a Profesional y Wompi pasa a $40')
 st = (await admin('GET', '/estado')).body
 ok(/Profesional/.test(st.talleres[0].alerta) && st.talleres.length === 1, 'el dueño recibe aviso y NO se crea otro taller')
+// 11b) El cliente cancela desde la PÁGINA DE WOMPI (no desde la app)
+{
+  W.subs[String(n0)][0].estado = 0; W.subs[String(n0)][0].estadoDescripcion = 'Cancelada'
+  db.prepare("UPDATE talleres SET revisado = NULL").run()
+  const antes = (await admin('GET', '/estado')).body.talleres[0]
+  await call('POST', '/v1/sync', { version: '61.48.4' }, AUTH2)
+  const des = (await admin('GET', '/estado')).body.talleres[0]
+  ok(des.estado === 'cancelado' && /página de Wompi/.test(des.alerta), 'si cancela desde la página de Wompi, el panel lo marca «cancelado» con aviso')
+  ok(des.pagado_hasta === antes.pagado_hasta, 'y conserva el tiempo que ya pagó')
+}
 // 12) Planes
 r = await admin('PUT', '/planes', { planes: { empresarial: { precio: 55 } } })
 ok(r.body.planes.empresarial.precio === 55 && r.body.planes.basico.precio === 15, 'el dueño cambia el precio de un plan')

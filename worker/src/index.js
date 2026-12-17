@@ -115,6 +115,15 @@ export async function refreshTaller(env, t) {
     await event(env, t.id, 'alerta', alerta)
   }
   let hasta = t.pagado_hasta
+  // El cliente CANCELÓ desde la página de Wompi (no desde la app): ya no queda ninguna
+  // suscripción activa en el enlace. Pasa a «cancelado» y CONSERVA lo que ya pagó (no se
+  // corta como cuando cancela desde la app). Wompi deja de cobrar solo.
+  if (t.estado === 'suscrito' && subs.length && dobles === 0) {
+    estado = 'cancelado'
+    const hastaTxt = String(hasta || '').slice(0, 10) || '—'
+    alerta = `El cliente CANCELÓ la suscripción desde la página de Wompi (${now.slice(0, 10)}). Conserva lo pagado hasta ${hastaTxt}; después la app se bloquea.`
+    await event(env, t.id, 'cancelado', alerta)
+  }
   if (t.estado === 'nuevo' || t.estado === 'manual') {
     // Primera vez que aparece la tarjeta afiliada: queda suscrito.
     estado = 'suscrito'
