@@ -10,7 +10,8 @@
 // ============================================================================
 const nowIso = () => new Date().toISOString()
 const str = (v, max = 200) => String(v ?? '').trim().slice(0, max)
-export const SYNC_TIPOS = ['cliente', 'moto', 'orden']
+// 'resumen': números del día de cada sucursal y lo que se está agotando (Tablero del Dueño, v61.48.11).
+export const SYNC_TIPOS = ['cliente', 'moto', 'orden', 'resumen']
 const MAX_LOTE = 300
 
 function randomCode() {
