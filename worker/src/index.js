@@ -408,7 +408,7 @@ function tallerOut(t, P) {
     precio: t.precio, costoExtras: t.costo_extras || 0, extras, precioEfectivo: effectivePrice(t, P), caps: effectiveCaps(t, P),
     estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: t.pagos_contados || 0, enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
     wompiEstado: t.wompi_estado, alerta: t.alerta || '', notas: t.notas || '', creado: t.creado, visto: t.visto, revisado: t.revisado,
-    vinculado: !!t.secret_hash,
+    vinculado: !!t.secret_hash, papelera: t.papelera || null,
     opciones: (() => { try { return JSON.parse(t.opciones_data || '{}') } catch { return {} } })(), opcionesFecha: t.opciones_fecha || null,
   }
 }
@@ -426,7 +426,7 @@ async function ultimaVersionPublicada() {
 
 async function adminState(env) {
   const P = await plans(env)
-  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id ORDER BY t.creado DESC').all()
+  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
   return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ultimaVersion: await ultimaVersionPublicada(), ...(await adminEmpresas(env)) })
@@ -547,16 +547,47 @@ async function adminMergeTaller(env, fromId, req) {
   return json({ ok: true })
 }
 
-/** Panel: borra un taller que sobra (pruebas, duplicados, instalaciones viejas). Nunca uno con suscripción activa o con cobros. */
+export const DIAS_PAPELERA = 30
+/** Panel: manda un taller a la PAPELERA (se puede restaurar; se borra solo a los 30 días). Nunca uno con suscripción activa o con cobros. */
 async function adminDeleteTaller(env, id) {
   const t = await getTaller(env, id)
   if (!t) return err(404, 'Taller no encontrado.')
   if (t.estado === 'suscrito') return err(409, 'Tiene una suscripción activa en Wompi: primero toque «Cancelar su suscripción».')
-  // No borrar talleres que siguen usando la app (se conectaron en los últimos 30 días).
-  const dias = t.visto ? (Date.now() - new Date(t.visto).getTime()) / 86400000 : 999
-  if (dias < 30) return err(409, `Este taller se conectó hace ${dias < 1 ? 'menos de un día' : Math.floor(dias) + ' día(s)'}: sigue usando la app. Solo se pueden eliminar talleres que no se conectan desde hace 30 días (pruebas, instalaciones viejas).`)
   const np = await env.DB.prepare('SELECT COUNT(*) AS n FROM pagos WHERE taller_id = ?').bind(id).first()
   if (np && np.n > 0) return err(409, `Tiene ${np.n} cobro(s) registrado(s). Si es un duplicado, use «Unir» para pasar sus cobros al taller correcto.`)
+  await env.DB.prepare('INSERT INTO papelera (taller_id, borrado) VALUES (?, ?) ON CONFLICT(taller_id) DO UPDATE SET borrado = excluded.borrado').bind(id, nowIso()).run()
+  await event(env, id, 'panel', `Panel: «${t.nombre || id}» se mandó a la papelera (se borra solo en ${DIAS_PAPELERA} días).`)
+  return json({ ok: true, papelera: true })
+}
+
+async function adminRestaurarTaller(env, id) {
+  await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(id).run()
+  await event(env, id, 'panel', 'Panel: se sacó de la papelera.')
+  return json({ ok: true })
+}
+
+/** Borra de verdad los talleres que llevan 30 días en la papelera. Si la app se volvió a conectar después de mandarlo a la papelera, lo saca de ahí (sigue en uso). */
+export async function vaciarPapelera(env, ahora = Date.now()) {
+  const { results } = await env.DB.prepare('SELECT p.taller_id, p.borrado, t.visto, t.estado, t.nombre FROM papelera p LEFT JOIN talleres t ON t.id = p.taller_id').all().catch(() => ({ results: [] }))
+  let n = 0
+  for (const r of results || []) {
+    if (!r.estado) { await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(r.taller_id).run(); continue }
+    if (r.visto && Date.parse(r.visto) > Date.parse(r.borrado)) {
+      await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(r.taller_id).run()
+      await event(env, r.taller_id, 'alerta', `«${r.nombre || r.taller_id}» salió de la papelera: la app se volvió a conectar (sigue en uso).`)
+      continue
+    }
+    if (ahora - Date.parse(r.borrado) < DIAS_PAPELERA * 86400000) continue
+    const np = await env.DB.prepare('SELECT COUNT(*) AS n FROM pagos WHERE taller_id = ?').bind(r.taller_id).first()
+    if (r.estado === 'suscrito' || (np && np.n > 0)) { await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(r.taller_id).run(); continue }
+    await borrarTallerDeVerdad(env, r.taller_id, r.nombre)
+    n++
+  }
+  return n
+}
+
+async function borrarTallerDeVerdad(env, id, nombre) {
+  const t = { nombre }
   const suc = await env.DB.prepare('SELECT * FROM sucursales WHERE taller_id = ?').bind(id).first()
   if (suc) {
     const emp = await env.DB.prepare('SELECT * FROM empresas WHERE id = ?').bind(suc.empresa_id).first()
@@ -572,9 +603,8 @@ async function adminDeleteTaller(env, id) {
     }
     await env.DB.prepare('DELETE FROM sucursales WHERE taller_id = ?').bind(id).run()
   }
-  for (const q of ['DELETE FROM sucursal_datos WHERE taller_id = ?', 'DELETE FROM solicitudes WHERE taller_id = ?', 'DELETE FROM taller_opciones WHERE taller_id = ?', 'DELETE FROM eventos WHERE taller_id = ?', 'DELETE FROM talleres WHERE id = ?'])
+  for (const q of ['DELETE FROM sucursal_datos WHERE taller_id = ?', 'DELETE FROM solicitudes WHERE taller_id = ?', 'DELETE FROM taller_opciones WHERE taller_id = ?', 'DELETE FROM eventos WHERE taller_id = ?', 'DELETE FROM papelera WHERE taller_id = ?', 'DELETE FROM talleres WHERE id = ?'])
     await env.DB.prepare(q).bind(id).run()
-  return json({ ok: true })
 }
 
 async function adminCancel(env, id) {
@@ -643,10 +673,11 @@ async function route(req, env, ctx) {
       if (p === '/admin/api/planes' && M === 'PUT') return adminPlans(env, req)
       if (p === '/admin/api/revisar' && M === 'POST') { const n = await refreshAll(env); return json({ ok: true, revisados: n }) }
       if (p.startsWith('/admin/api/empresas') || p.startsWith('/admin/api/solicitudes')) return adminEmpresaAction(env, p.slice('/admin/api'.length), M, req, { event, json, err })
-      const m = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})(\/cancelar)?$/)
+      const m = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})(\/cancelar|\/restaurar)?$/)
       if (m && M === 'PUT' && !m[2]) return adminUpdateTaller(env, m[1], req)
-      if (m && M === 'POST' && m[2]) return adminCancel(env, m[1])
+      if (m && M === 'POST' && m[2] === '/cancelar') return adminCancel(env, m[1])
       if (m && M === 'DELETE' && !m[2]) return adminDeleteTaller(env, m[1])
+      if (m && M === 'POST' && m[2] === '/restaurar') return adminRestaurarTaller(env, m[1])
       const mu = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/unir$/)
       if (mu && M === 'POST') return adminMergeTaller(env, mu[1], req)
       return err(404, 'No encontrado.')
@@ -659,5 +690,5 @@ async function route(req, env, ctx) {
 
 export default {
   fetch: handle,
-  async scheduled(_event, env, ctx) { ctx.waitUntil(refreshAll(env)) },
+  async scheduled(_event, env, ctx) { ctx.waitUntil(refreshAll(env).then(() => vaciarPapelera(env)).catch(() => {})) },
 }

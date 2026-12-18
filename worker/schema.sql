@@ -123,3 +123,6 @@ CREATE TABLE IF NOT EXISTS sucursal_datos (
   direccion TEXT NOT NULL DEFAULT '',
   telefono TEXT NOT NULL DEFAULT ''
 );
+
+-- Papelera del panel: talleres eliminados que se pueden restaurar; se borran solos a los 30 días.
+CREATE TABLE IF NOT EXISTS papelera (taller_id TEXT PRIMARY KEY, borrado TEXT NOT NULL);

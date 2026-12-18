@@ -3,7 +3,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { readFileSync } from 'node:fs'
 import { createPublicKey, generateKeyPairSync, verify, createHmac } from 'node:crypto'
-import worker, { addMonths } from '../src/index.js'
+import worker, { addMonths, vaciarPapelera } from '../src/index.js'
 
 let fails = 0
 const ok = (c, m) => { if (c) console.log('✓', m); else { fails++; console.log('✗', m) } }
@@ -304,11 +304,24 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   const IID5 = 'inst-taller-0005'
   await call('POST', '/v1/register', { installId: IID5, secret: 'h'.repeat(40), nombre: 'Taller QA', edition: 'profesional' })
   ok((await admin('DELETE', '/talleres/' + IID4)).status === 409, 'eliminar: no deja borrar un taller con cobros')
-  ok((await admin('DELETE', '/talleres/' + IID5)).status === 409, 'eliminar: no deja borrar un taller que se conectó hace poco')
   db.prepare("UPDATE talleres SET visto = ? WHERE id = ?").run(new Date(Date.now() - 40 * 86400000).toISOString(), IID5)
   r = await admin('DELETE', '/talleres/' + IID5)
   st = (await admin('GET', '/estado')).body
-  ok(r.status === 200 && !st.talleres.some(t => t.id === IID5), 'eliminar: el taller de prueba desaparece del panel')
+  ok(r.status === 200 && st.talleres.find(t => t.id === IID5)?.papelera, 'papelera: «eliminar» lo manda a la papelera (no se borra todavía)')
+  ok((await admin('POST', '/talleres/' + IID5 + '/restaurar')).status === 200 && !(await admin('GET', '/estado')).body.talleres.find(t => t.id === IID5).papelera, 'papelera: se puede restaurar')
+  await admin('DELETE', '/talleres/' + IID5)
+  ok((await vaciarPapelera(env)) === 0 && (await admin('GET', '/estado')).body.talleres.some(t => t.id === IID5), 'papelera: antes de 30 días sigue ahí')
+  ok((await vaciarPapelera(env, Date.now() + 31 * 86400000)) === 1, 'papelera: a los 30 días se borra solo')
+  st = (await admin('GET', '/estado')).body
+  ok(!st.talleres.some(t => t.id === IID5), 'eliminar: el taller de prueba desaparece del panel')
+  const IID6 = 'inst-taller-0006'
+  await call('POST', '/v1/register', { installId: IID6, secret: 'k'.repeat(40), nombre: 'Taller vivo', edition: 'profesional' })
+  db.prepare("UPDATE talleres SET visto = ? WHERE id = ?").run(new Date(Date.now() - 86400000).toISOString(), IID6)
+  await admin('DELETE', '/talleres/' + IID6)
+  db.prepare("UPDATE talleres SET visto = ? WHERE id = ?").run(new Date(Date.now() + 60000).toISOString(), IID6)
+  await vaciarPapelera(env, Date.now() + 31 * 86400000)
+  st = (await admin('GET', '/estado')).body
+  ok(st.talleres.find(t => t.id === IID6) && !st.talleres.find(t => t.id === IID6).papelera, 'papelera: si la app se vuelve a conectar, sale sola de la papelera')
   ok(st.talleres.some(t => t.id === IID4), 'eliminar: los demás talleres siguen ahí')
 }
 ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cortos: 31 ene + 1 mes = 28 feb')
