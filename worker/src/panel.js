@@ -73,8 +73,7 @@ function render(){
  $('#resumen').innerHTML=[['Talleres',ts.length],['Suscritos',act.length],['Ingreso mensual',money(mrr)],['Con alerta',ts.filter(t=>t.alerta).length],['Solicitudes',(S.solicitudes||[]).length]].map(([k,v])=>'<div class="card" style="margin:0"><div class="muted small">'+k+'</div><div style="font-size:22px;font-weight:700">'+v+'</div></div>').join('');
  $('#avisos').innerHTML=(S.wompi?'':'<div class="alert bad">Wompi todavía no está configurado: los talleres no pueden suscribirse. Faltan WOMPI_APP_ID y WOMPI_API_SECRET.</div>')+ts.filter(t=>t.alerta).map(t=>'<div class="alert bad"><b>'+esc(t.nombre||t.id)+':</b> '+esc(t.alerta)+'</div>').join('');
  const q=($('#buscar').value||'').toLowerCase();
- const verN=v=>String(v||'').split('.').reduce((a,x)=>a*1000+(parseInt(x,10)||0),0);
- const verMax=Math.max(verN(S.ultimaVersion),...ts.map(t=>verN(t.version)));
+ verMax=Math.max(verN(S.ultimaVersion),...ts.map(t=>verN(t.version)));
  { const conV=ts.filter(t=>t.version), alDia=conV.filter(t=>verN(t.version)>=verMax); const vtxt=S.ultimaVersion&&verN(S.ultimaVersion)>=verMax?S.ultimaVersion:(ts.find(t=>verN(t.version)===verMax)||{}).version||''; const el=$('#tver'); if(el) el.textContent=conV.length?('Última versión publicada: '+vtxt+' · '+alDia.length+' de '+conV.length+' talleres ya la tienen. La versión se actualiza cuando la app del taller vuelve a conectarse después de instalarla.'):''; }
  $('#tt').innerHTML=ts.filter(t=>!q||(t.nombre+' '+t.telefono+' '+t.email+' '+t.id).toLowerCase().includes(q)).map(rowT).join('')||'<tr><td colspan="8" class="muted">Todavía no se ha conectado ningún taller.</td></tr>';
  $('#tp').innerHTML=Object.entries(S.planes).map(([k,p])=>'<tr><td><b>'+esc(p.nombre)+'</b></td>'+['precio','admins','mecanicos','encargados','rolesExtra'].map(f=>'<td><input data-p="'+k+'" data-f="'+f+'" type="number" min="0" step="'+(f==='precio'?'0.01':'1')+'" value="'+p[f]+'"></td>').join('')+'</tr>').join('');
@@ -84,6 +83,7 @@ function render(){
  document.querySelectorAll('#tt tr.click').forEach(tr=>tr.onclick=()=>openT(tr.dataset.id));
 }
 // Fila de un taller (misma en «Talleres» y en cada empresa).
+const verN=v=>String(v||'').split('.').reduce((a,x)=>a*1000+(parseInt(x,10)||0),0);let verMax=0;
 function rowT(t){return '<tr class="click" data-id="'+esc(t.id)+'"><td><b>'+esc(t.nombre||'(sin nombre)')+'</b>'+sucDe(t.id)+'<div class="muted small">'+esc(t.telefono||'')+' '+esc(t.email||'')+'</div></td><td>'+esc(S.planes[t.plan]?.nombre||t.plan)+'</td><td class="right">'+money(t.precioEfectivo)+(t.precio!==null&&t.precio!==undefined?' <span class="pill">propio</span>':'')+'</td><td><span class="pill p-'+t.estado+'">'+(EST[t.estado]||t.estado)+'</span>'+(t.alerta?' ⚠️':'')+'</td><td>'+fdate(t.pagadoHasta)+'</td><td class="right">'+t.pagos+'</td><td>'+(t.version?(verN(t.version)<verMax?'<span class="pill" style="background:#fef3c7;color:#92400e" title="Todavía no se actualiza">'+esc(t.version)+'</span>':'<span class="pill" style="background:#dcfce7;color:#166534">'+esc(t.version)+'</span>'):'<span class="muted small">—</span>')+'</td><td class="small muted">'+fdt(t.visto)+'</td></tr>'}
 function sucDe(id){for(const e of (S.empresas||[])){const x=e.sucursales.find(s=>s.id===id);if(x)return ' <span class="pill">'+esc(e.nombre)+' · '+esc(x.sucursal||'(sin nombre de sucursal)')+(x.codigo?' · '+esc(x.codigo):'')+'</span>'}return ''}
 const FP={sucursal:'Por sucursal (cada una paga la suya)',unico:'Un solo pago (la casa matriz paga todas)'};
