@@ -487,7 +487,11 @@ async function adminUpdateTaller(env, id, req) {
   // Si cambió el precio y ya tiene enlace en Wompi, se actualiza el monto del enlace.
   const after = await getTaller(env, id)
   const nuevo = effectivePrice(after, P)
-  if (after.wompi_enlace_id && ['nuevo', 'suscrito'].includes(after.estado) && Math.abs((after.wompi_monto || 0) - nuevo) >= 0.005 && wompiConfigured(env)) {
+  // v61.49: un precio de $0 (sucursal que paga la casa matriz) NUNCA se manda a Wompi: el enlace conserva su monto.
+  if (after.wompi_enlace_id && ['nuevo', 'suscrito'].includes(after.estado) && !(nuevo > 0) && (after.wompi_monto || 0) > 0) {
+    warn = `Este taller quedó en $0 pero tiene un cobro en Wompi de $${Number(after.wompi_monto).toFixed(2)}. Si ya no debe pagar, toque «Cancelar su suscripción»; si sí debe pagar, póngale su precio.`
+  }
+  if (nuevo > 0 && after.wompi_enlace_id && ['nuevo', 'suscrito'].includes(after.estado) && Math.abs((after.wompi_monto || 0) - nuevo) >= 0.005 && wompiConfigured(env)) {
     try {
       const plan = P[after.plan] || P.basico
       await updateRecurringLink(env, fx(env), after.wompi_enlace_id, { nombre: `Gestion Biker ${plan.nombre} - ${after.nombre || 'Taller'}`, monto: nuevo })
