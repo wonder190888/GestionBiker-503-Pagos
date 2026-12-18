@@ -110,6 +110,11 @@ export async function refreshTaller(env, t) {
   const nuevos = n - (t.pagos_contados || 0)
   let estado = t.estado
   let alerta = t.alerta || ''
+  // Si ya quedó UNA sola suscripción activa, el aviso de doble cobro se quita solo.
+  if (/suscripciones en Wompi/.test(alerta) && dobles <= 1) {
+    alerta = ''
+    await event(env, t.id, 'alerta', 'Resuelto: ya queda una sola suscripción activa en Wompi.')
+  }
   if (subs.length > 1 && dobles > 1 && !/suscripciones en Wompi/.test(alerta)) {
     alerta = `Este taller tiene ${subs.length} suscripciones en Wompi al mismo enlace (posible DOBLE COBRO). Cancele en Wompi las que sobran y deje una sola.`
     await event(env, t.id, 'alerta', alerta)
