@@ -233,7 +233,18 @@ async function switchPlan(env, t, plan, origen) {
 async function appSubscribe(env, t, req) {
   if (!wompiConfigured(env)) return err(503, 'Los pagos en línea todavía no están configurados. Contacte a Soporte.')
   if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
-  if (t.estado === 'suscrito') return err(409, 'Ya tiene una suscripción activa. Use «Cambiar de plan».')
+  if (t.estado === 'suscrito') {
+    // v61.49.4 — SUSCRITO PERO VENCIDO (Wompi no pudo cobrar: tarjeta rechazada, vencida…):
+    // se le abre la página de Wompi de SU enlace para que se suscriba con otra tarjeta y pague.
+    // Primero se pregunta a Wompi por si el cobro ya entró.
+    const vencido = (x) => !x.pagado_hasta || Date.parse(x.pagado_hasta) < Date.now()
+    if (vencido(t)) { try { t = await refreshTaller(env, t) || t; t = await getTaller(env, t.id) || t } catch {} }
+    if (vencido(t) && t.wompi_enlace_url) {
+      await event(env, t.id, 'alerta', 'El taller está VENCIDO sin cobro de Wompi y abrió la página de pago para poner otra tarjeta. Si se suscribe de nuevo, cancele en Wompi la suscripción vieja para no cobrar doble.')
+      return json({ url: t.wompi_enlace_url, monto: t.wompi_monto || 0, renovar: true })
+    }
+    return err(409, 'Su suscripción está al día: Wompi cobra solo cada mes. Para cambiar de plan use «Cambiar de plan».')
+  }
   const b = req ? await req.json().catch(() => ({})) : {}
   if (b.plan === 'empresarial' && t.plan !== 'empresarial') return err(403, COTIZAR_MSG)
   const cob = await cobertura(env, t.id)

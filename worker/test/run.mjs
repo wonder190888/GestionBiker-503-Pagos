@@ -113,6 +113,13 @@ ok(r.body.suscripcion.estado === 'suscrito' && L.p.managed && L.p.estado === 'su
 ok(Date.parse(L.p.hasta) > Date.now() + 2 * 86400e3, 'mientras llega el primer cobro tiene 3 días')
 ok(L.p.nivel === 3 && L.p.caps.mecanicos === 6 && L.p.caps.admins === 2, 'la licencia trae nivel y topes')
 
+// v61.49.4: suscrito y al día → no deja pagar otra vez; suscrito y VENCIDO (Wompi no cobró) → abre su página de Wompi
+ok((await call('POST', '/v1/subscribe', {}, auth)).status === 409, 'suscrito al día: no se paga dos veces')
+{ const antes = db.prepare('SELECT pagado_hasta FROM talleres WHERE id = ?').get(IID).pagado_hasta
+  db.prepare('UPDATE talleres SET pagado_hasta = ? WHERE id = ?').run(new Date(Date.now() - 86400e3).toISOString(), IID)
+  const rv = await call('POST', '/v1/subscribe', {}, auth)
+  ok(rv.status === 200 && rv.body.renovar === true && /^https?:/.test(rv.body.url || ''), 'suscrito VENCIDO sin cobro: le abre la página de Wompi para poner otra tarjeta')
+  db.prepare('UPDATE talleres SET pagado_hasta = ? WHERE id = ?').run(antes, IID) }
 // 5) Primer cobro
 W.subs['1'][0].pagosRealizados = 1
 db.prepare("UPDATE talleres SET revisado = NULL").run()
