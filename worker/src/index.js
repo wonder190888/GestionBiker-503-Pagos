@@ -575,6 +575,18 @@ async function adminDeleteTaller(env, id) {
   return json({ ok: true, papelera: true })
 }
 
+// v61.52.5 — CÓDIGO DE SOPORTE: entrada de Soporte sin contraseña fija. Firmado con la misma
+// llave Ed25519 de las licencias, para UN taller (iid), vence en 30 minutos y la app lo acepta
+// una sola vez (guarda el número usado en su bitácora).
+async function adminCodigoSoporte(env, id) {
+  const t = await env.DB.prepare('SELECT id FROM talleres WHERE id = ?').bind(id).first()
+  if (!t) return err(404, 'Taller no encontrado.')
+  const vence = new Date(Date.now() + 30 * 60 * 1000).toISOString()
+  const n = [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('')
+  const codigo = await signLicense(env, { v: 'sop1', iid: id, exp: vence, n })
+  return json({ ok: true, codigo, vence })
+}
+
 async function adminRestaurarTaller(env, id) {
   await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(id).run()
   await event(env, id, 'panel', 'Panel: se sacó de la papelera.')
@@ -693,6 +705,8 @@ async function route(req, env, ctx) {
       if (m && M === 'POST' && m[2] === '/cancelar') return adminCancel(env, m[1])
       if (m && M === 'DELETE' && !m[2]) return adminDeleteTaller(env, m[1])
       if (m && M === 'POST' && m[2] === '/restaurar') return adminRestaurarTaller(env, m[1])
+      const ms = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/soporte$/)
+      if (ms && M === 'POST') return adminCodigoSoporte(env, ms[1])
       const mu = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/unir$/)
       if (mu && M === 'POST') return adminMergeTaller(env, mu[1], req)
       return err(404, 'No encontrado.')

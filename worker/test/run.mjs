@@ -316,6 +316,14 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   st = (await admin('GET', '/estado')).body
   ok(r.status === 200 && st.talleres.find(t => t.id === IID5)?.papelera, 'papelera: «eliminar» lo manda a la papelera (no se borra todavía)')
   ok((await admin('POST', '/talleres/' + IID5 + '/restaurar')).status === 200 && !(await admin('GET', '/estado')).body.talleres.find(t => t.id === IID5).papelera, 'papelera: se puede restaurar')
+  { // v61.52.5 código de soporte
+    const r = await admin('POST', '/talleres/' + IID5 + '/soporte')
+    const [b, sg] = String(r.body?.codigo || '').split('.')
+    const okSig = b && verify(null, Buffer.from(b), createPublicKey({ key: publicKey.export({ type: 'spki', format: 'der' }), format: 'der', type: 'spki' }), Buffer.from(sg, 'base64url'))
+    const pl = b ? JSON.parse(Buffer.from(b, 'base64url').toString()) : {}
+    ok(r.status === 200 && okSig && pl.v === 'sop1' && pl.iid === IID5 && new Date(pl.exp) > new Date() && pl.n.length === 24, 'código de soporte firmado para ese taller')
+    ok((await admin('POST', '/talleres/noexiste123/soporte')).status === 404, 'código de soporte: taller inexistente = 404')
+  }
   await admin('DELETE', '/talleres/' + IID5)
   ok((await vaciarPapelera(env)) === 0 && (await admin('GET', '/estado')).body.talleres.some(t => t.id === IID5), 'papelera: antes de 30 días sigue ahí')
   ok((await vaciarPapelera(env, Date.now() + 31 * 86400000)) === 1, 'papelera: a los 30 días se borra solo')
