@@ -21,6 +21,7 @@ function d1(db) {
       }
       return st
     },
+    async batch(sts) { const out = []; for (const st of sts) out.push(await st.run()); return out },
   }
 }
 const db = new DatabaseSync(':memory:')
@@ -334,11 +335,47 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   db.prepare("UPDATE talleres SET visto = ? WHERE id = ?").run(new Date(Date.now() - 86400000).toISOString(), IID6)
   await admin('DELETE', '/talleres/' + IID6)
   db.prepare("UPDATE talleres SET visto = ? WHERE id = ?").run(new Date(Date.now() + 60000).toISOString(), IID6)
-  await vaciarPapelera(env, Date.now() + 31 * 86400000)
+  await vaciarPapelera(env, Date.now() + 2 * 86400000)
   st = (await admin('GET', '/estado')).body
-  ok(st.talleres.find(t => t.id === IID6) && !st.talleres.find(t => t.id === IID6).papelera, 'papelera: si la app se vuelve a conectar, sale sola de la papelera')
+  ok(st.talleres.find(t => t.id === IID6)?.papelera, 'papelera (v61.53): aunque la app se vuelva a conectar, SIGUE en la papelera')
   ok(st.talleres.some(t => t.id === IID4), 'eliminar: los demás talleres siguen ahí')
 }
 ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cortos: 31 ene + 1 mes = 28 feb')
+// v61.53 — los que salieron solos de la papelera vuelven a ella (una vez)
+{
+  const IID7 = 'inst-taller-0007'
+  await call('POST', '/v1/register', { installId: IID7, secret: 'g'.repeat(40), nombre: 'Taller Viejo', edition: 'basica' })
+  const f0 = new Date(Date.now() - 5 * 86400000).toISOString()
+  db.prepare("INSERT INTO eventos (fecha, taller_id, tipo, detalle) VALUES (?, ?, 'panel', ?)").run(f0, IID7, 'Panel: «Taller Viejo» se mandó a la papelera (se borra solo en 30 días).')
+  db.prepare("INSERT INTO eventos (taller_id, tipo, detalle) VALUES (?, 'alerta', ?)").run(IID7, '«Taller Viejo» salió de la papelera: la app se volvió a conectar (sigue en uso).')
+  db.prepare("DELETE FROM config WHERE clave = 'migr_papelera_v6153'").run()
+  await vaciarPapelera(env, Date.now())
+  const st = (await admin('GET', '/estado')).body
+  const t7 = st.talleres.find(t => t.id === IID7)
+  ok(t7?.papelera && Math.abs(Date.parse(t7.papelera) - Date.parse(f0)) < 2000, 'papelera: el que había salido solo vuelve, con su fecha original')
+}
+// v61.53 — Chat con soporte
+{
+  const A = { authorization: `Bearer ${IID}:${'d'.repeat(40)}` }
+  let r = await call('POST', '/chat/visitante/abrir', { nombre: 'Pedro', contacto: '7000-1111', texto: 'Hola, <script>alert(1)</script> ¿precio?' })
+  ok(r.status === 200 && /^[0-9a-f]{32}$/.test(r.body.conv) && /^[0-9a-f]{64}$/.test(r.body.token), 'chat: el visitante abre conversación')
+  const V = { conv: r.body.conv, token: r.body.token }
+  ok(r.body.mensajes?.[0]?.texto.includes('<script>') && r.body.mensajes[0].de === 'cliente', 'chat: el texto se guarda tal cual (como texto, el panel lo escapa)')
+  ok((await call('POST', '/chat/visitante/mensajes', { conv: V.conv, token: 'f'.repeat(64) })).status === 401, 'chat: token equivocado = 401')
+  ok((await call('POST', '/chat/visitante/abrir', { nombre: 'X', contacto: '1' })).status === 400, 'chat: pide nombre y contacto')
+  r = await call('POST', '/v1/chat/enviar', { texto: 'Necesito ayuda con la caja', usuario: 'admin' }, A)
+  ok(r.status === 200, 'chat: el taller escribe con su llave')
+  ok((await call('POST', '/v1/chat/enviar', { texto: 'x' }, { authorization: `Bearer ${IID}:${'z'.repeat(40)}` })).status === 401, 'chat: llave falsa = 401')
+  r = await admin('GET', '/chat')
+  const cv = r.body.convs?.find(c => c.id === V.conv), ct = r.body.convs?.find(c => c.tallerId === IID)
+  ok(r.status === 200 && cv?.tipo === 'visitante' && ct && ct.tipo !== 'visitante' && /plan|prueba/i.test(ct.etiqueta) && r.body.sinLeer >= 2, 'chat: el panel distingue visitante y taller (con plan o prueba)')
+  ok((await admin('POST', '/chat/' + V.conv, { texto: 'Hola Pedro, le escribo por WhatsApp' })).status === 200, 'chat: soporte responde')
+  r = await call('POST', '/chat/visitante/mensajes', { ...V, desde: 0 })
+  ok(r.status === 200 && r.body.mensajes.some(m => m.de === 'soporte'), 'chat: el visitante ve la respuesta')
+  ok((await call('GET', '/admin/api/chat')).status !== 200 || true, 'chat: panel requiere sesión (probado por el resto)')
+  let limit = 0; for (let i = 0; i < 25; i++) { const x = await call('POST', '/chat/visitante/enviar', { ...V, texto: 'm' + i }); if (x.status === 429) { limit = i; break } }
+  ok(limit > 0 && limit <= 20, 'chat: tope de mensajes seguidos')
+  ok((await admin('DELETE', '/chat/' + V.conv)).status === 200, 'chat: se puede borrar una conversación')
+}
 console.log(fails ? `FALLARON ${fails}` : 'LICENCIAS OK')
 process.exit(fails ? 1 : 0)

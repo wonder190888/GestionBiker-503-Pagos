@@ -12,6 +12,7 @@
 //   renueva la licencia. «Cancelar» desactiva el enlace y corta la licencia
 //   de inmediato (entra a los 7 días de aviso de la app).
 // ============================================================================
+import { rutaVisitante, rutaTaller, rutaPanel } from './chat.js'
 import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, effectiveCaps, planFromEdition } from './plans.js'
 import { signLicense, sha256Hex, safeEqual, makeSession, checkSession } from './crypto.js'
 import { wompiConfigured, createRecurringLink, updateRecurringLink, disableRecurringLink, listSubscriptions, validWebhook } from './wompi.js'
@@ -593,20 +594,40 @@ async function adminRestaurarTaller(env, id) {
   return json({ ok: true })
 }
 
-/** Borra de verdad los talleres que llevan 30 días en la papelera. Si la app se volvió a conectar después de mandarlo a la papelera, lo saca de ahí (sigue en uso). */
+// v61.53 — Una sola vez: vuelve a poner en la papelera los talleres que salieron SOLOS de ella
+// (la regla vieja los sacaba cuando su app se reconectaba). Conserva la fecha original de borrado,
+// así la cuenta de 30 días sigue donde iba. No toca los que el dueño restauró a mano.
+async function devolverAPapelera(env) {
+  const hecho = await env.DB.prepare('SELECT valor FROM config WHERE clave = ?').bind('migr_papelera_v6153').first()
+  if (hecho) return
+  const { results } = await env.DB.prepare("SELECT DISTINCT taller_id FROM eventos WHERE detalle LIKE '%salió de la papelera%'").all()
+  for (const r of results || []) {
+    const id = r.taller_id
+    const ult = await env.DB.prepare("SELECT detalle FROM eventos WHERE taller_id = ? AND (detalle LIKE '%papelera%') ORDER BY id DESC LIMIT 1").bind(id).first()
+    if (!ult || !String(ult.detalle).includes('salió de la papelera')) continue
+    const t = await env.DB.prepare('SELECT id, nombre FROM talleres WHERE id = ?').bind(id).first()
+    if (!t) continue
+    const env1 = await env.DB.prepare("SELECT fecha FROM eventos WHERE taller_id = ? AND detalle LIKE '%se mandó a la papelera%' ORDER BY id DESC LIMIT 1").bind(id).first()
+    const borrado = env1?.fecha || nowIso()
+    await env.DB.prepare('INSERT INTO papelera (taller_id, borrado) VALUES (?, ?) ON CONFLICT(taller_id) DO NOTHING').bind(id, borrado).run()
+    await event(env, id, 'panel', `«${t.nombre || id}» volvió a la papelera (había salido sola cuando su app se reconectó).`)
+  }
+  await env.DB.prepare('INSERT INTO config (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO NOTHING').bind('migr_papelera_v6153', nowIso()).run()
+}
+
+/** Borra de verdad los talleres que llevan 30 días en la papelera (menos los que tienen suscripción o pagos). */
 export async function vaciarPapelera(env, ahora = Date.now()) {
+  await devolverAPapelera(env).catch(() => {})
   const { results } = await env.DB.prepare('SELECT p.taller_id, p.borrado, t.visto, t.estado, t.nombre FROM papelera p LEFT JOIN talleres t ON t.id = p.taller_id').all().catch(() => ({ results: [] }))
   let n = 0
   for (const r of results || []) {
     if (!r.estado) { await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(r.taller_id).run(); continue }
-    if (r.visto && Date.parse(r.visto) > Date.parse(r.borrado)) {
-      await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(r.taller_id).run()
-      await event(env, r.taller_id, 'alerta', `«${r.nombre || r.taller_id}» salió de la papelera: la app se volvió a conectar (sigue en uso).`)
-      continue
-    }
+    // v61.53: lo que el dueño manda a la papelera SE QUEDA ahí aunque la app se vuelva a conectar
+    // (antes salía solo y el dueño veía «desaparecer» la papelera). Solo él lo restaura.
     if (ahora - Date.parse(r.borrado) < DIAS_PAPELERA * 86400000) continue
     const np = await env.DB.prepare('SELECT COUNT(*) AS n FROM pagos WHERE taller_id = ?').bind(r.taller_id).first()
-    if (r.estado === 'suscrito' || (np && np.n > 0)) { await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(r.taller_id).run(); continue }
+    // Con suscripción o con pagos registrados NO se borra solo (protege el historial de cobros): sigue en la papelera para que el dueño decida.
+    if (r.estado === 'suscrito' || (np && np.n > 0)) continue
     await borrarTallerDeVerdad(env, r.taller_id, r.nombre)
     n++
   }
@@ -664,6 +685,9 @@ async function route(req, env, ctx) {
     if (p === '/v1/public-key' && M === 'GET') return json({ publicKey: String(env.LICENSE_PUBLIC_KEY || '') })
     // App de los talleres
     if (p === '/v1/register' && M === 'POST') return appRegister(env, req)
+    // v61.53 — Chat con soporte: visitantes de la página (sin taller)
+    const mv = p.match(/^\/chat\/visitante\/(abrir|mensajes|enviar)$/)
+    if (mv && M === 'POST') return rutaVisitante(env, req, mv[1], { json, err })
     if (p.startsWith('/v1/')) {
       const t = await appAuth(env, req)
       if (!t) return err(401, 'Instalación no vinculada.')
@@ -672,6 +696,8 @@ async function route(req, env, ctx) {
       if (p === '/v1/change-plan' && M === 'POST') return appChangePlan(env, t, req)
       if (p === '/v1/cancel' && M === 'POST') return appCancel(env, t)
       if (p === '/v1/support-change' && M === 'POST') return appSupportChange(env, t, req)
+      const mc = p.match(/^\/v1\/chat\/(mensajes|enviar)$/)
+      if (mc && M === 'POST') return rutaTaller(env, t, req, mc[1], { json, err })
       // Empresas con sucursales (plan Empresarial)
       const helpers = { event, json, err }
       const me = p.match(/^\/v1\/empresa(?:\/(crear|codigo|unirse|sucursal))?$/)
@@ -696,6 +722,7 @@ async function route(req, env, ctx) {
     if (p.startsWith('/admin/api/')) {
       if (!(await checkSession(env, cookieOf(req, COOKIE)))) return err(401, 'Inicie sesión.')
       if (req.headers.get('x-panel') !== '1') return err(403, 'Petición no permitida.')
+      if (p === '/admin/api/chat' || p.startsWith('/admin/api/chat/')) return rutaPanel(env, req, p, M, { json, err })
       if (p === '/admin/api/estado' && M === 'GET') return adminState(env)
       if (p === '/admin/api/planes' && M === 'PUT') return adminPlans(env, req)
       if (p === '/admin/api/revisar' && M === 'POST') { const n = await refreshAll(env); return json({ ok: true, revisados: n }) }

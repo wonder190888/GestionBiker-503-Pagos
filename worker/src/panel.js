@@ -36,7 +36,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}label{display:block;font-size:12px;co
 <main>
   <div id="avisos"></div>
   <div class="grid" id="resumen" style="margin-bottom:16px"></div>
-  <div class="tabs"><button data-t="talleres" class="on">Talleres</button><button data-t="empresas">Empresas</button><button data-t="planes">Planes y precios</button><button data-t="pagos">Cobros</button><button data-t="eventos">Historial</button></div>
+  <div class="tabs"><button data-t="talleres" class="on">Talleres</button><button data-t="empresas">Empresas</button><button data-t="planes">Planes y precios</button><button data-t="pagos">Cobros</button><button data-t="eventos">Historial</button><button data-t="chat">💬 Chat de soporte <span id="chatn" class="pill" hidden></span></button></div>
   <section id="t-talleres" class="card"><h2>Talleres</h2><input id="buscar" placeholder="Buscar taller…" style="margin-bottom:10px">
     <div style="overflow:auto"><table><thead><tr><th>Taller</th><th>Plan</th><th class="right">Precio/mes</th><th>Estado</th><th>Pagado hasta</th><th class="right">Cobros</th><th>Versión</th><th>Visto</th></tr></thead><tbody id="tt"></tbody></table></div><p id="tver" class="small muted"></p>
     <p class="muted small">Los talleres aparecen solos cuando su Gestion Biker se conecta. Toque uno para ponerle plan, precio propio, usuarios extra, días o suspenderlo.</p>
@@ -52,6 +52,11 @@ dialog::backdrop{background:rgba(0,0,0,.6)}label{display:block;font-size:12px;co
     <div class="row" style="margin-top:12px"><button class="primary" id="gplanes">Guardar planes</button><span id="pmsg" class="muted small"></span></div></section>
   <section id="t-pagos" class="card" hidden><h2>Cobros</h2><div style="overflow:auto"><table><thead><tr><th>Fecha</th><th>Taller</th><th class="right">Monto</th><th>Fuente</th><th>Detalle</th></tr></thead><tbody id="tpg"></tbody></table></div></section>
   <section id="t-eventos" class="card" hidden><h2>Historial</h2><div style="overflow:auto"><table><thead><tr><th>Fecha</th><th>Taller</th><th>Qué pasó</th></tr></thead><tbody id="tev"></tbody></table></div></section>
+  <section id="t-chat" class="card" hidden><h2>Chat de soporte</h2>
+    <p class="muted small">Mensajes de visitantes de app.gestionbiker.com y de talleres desde el programa. Cada conversación dice quién es: visitante sin taller, taller con suscripción (y su plan) o taller en prueba gratis. Todo se muestra como texto: los mensajes no pueden ejecutar nada.</p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start"><div id="clist" style="flex:1 1 300px;min-width:0;max-height:70vh;overflow:auto"></div>
+    <div style="flex:2 1 420px;min-width:0"><div id="chead" class="small muted">Elija una conversación.</div><div id="cthread" style="max-height:52vh;overflow:auto;margin:8px 0;display:flex;flex-direction:column;gap:8px"></div>
+    <div id="cform" hidden><textarea id="ctext" rows="3" maxlength="1500" placeholder="Escriba su respuesta…" style="width:100%"></textarea><div class="row" style="margin-top:6px"><button class="primary" id="csend">Responder</button><button id="ccerrar"></button><button class="danger" id="cborrar">Borrar conversación</button></div></div></div></div></section>
 </main></div>
 <dialog id="dlg"><form method="dialog" id="dform" onsubmit="return false"><h2 id="dtitle" style="margin-top:0"></h2><div id="dbody"></div>
 <div id="derr" class="alert bad" hidden></div><div id="dok" class="alert ok" hidden></div>
@@ -179,7 +184,7 @@ async function save(extra){$('#derr').hidden=true;$('#dok').hidden=true;const t=
  try{const r=await api('/talleres/'+encodeURIComponent(t.id),{method:'PUT',body});await load();openT(t.id);ok(r.aviso||'Guardado. La app del taller lo recibe en su próxima conexión (máximo 1 hora, o al momento si presionan «Actualizar» en Mi suscripción).')}catch(e){bad(e.message)}}
 $('#dsave').onclick=()=>save();$('#dclose').onclick=()=>$('#dlg').close();
 $('#buscar').oninput=render;
-document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));['talleres','empresas','planes','pagos','eventos'].forEach(k=>$('#t-'+k).hidden=k!==tab)});
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));['talleres','empresas','planes','pagos','eventos','chat'].forEach(k=>$('#t-'+k).hidden=k!==tab);if(tab==='chat')loadChat().catch(e=>bad(e.message))});
 $('#gplanes').onclick=async()=>{const planes={};document.querySelectorAll('#tp input').forEach(i=>{(planes[i.dataset.p]=planes[i.dataset.p]||{})[i.dataset.f]=Number(i.value)});
  try{await api('/planes',{method:'PUT',body:{planes}});$('#pmsg').textContent='Guardado.';await load()}catch(e){$('#pmsg').textContent=e.message}};
 $('#revisar').onclick=async()=>{$('#revisar').disabled=true;try{await api('/revisar',{method:'POST'});await load()}catch(e){alertBox(e.message)}finally{$('#revisar').disabled=false}};
@@ -187,5 +192,26 @@ function alertBox(m){$('#avisos').insertAdjacentHTML('afterbegin','<div class="a
 $('#salir').onclick=async()=>{await fetch('/admin/api/logout',{method:'POST',headers:{'x-panel':'1'}});show(false)};
 async function login(){$('#lerr').hidden=true;try{await api('/login',{method:'POST',body:{password:$('#pw').value}});$('#pw').value='';await load()}catch(e){$('#lerr').textContent=e.message;$('#lerr').hidden=false}}
 $('#lbtn').onclick=login;$('#pw').onkeydown=e=>{if(e.key==='Enter')login()};
+
+// v61.53 — CHAT DE SOPORTE (todo con esc(): los mensajes nunca se pintan como HTML)
+let CH={convs:[],abierta:null,ult:0};
+const COL={visitante:'#6b7280',suscrito:'#16a34a',prueba:'#d97706',manual:'#2563eb',cancelado:'#7d2a33',suspendido:'#7d2a33',taller:'#6b7280'};
+async function loadChat(){const r=await api('/chat');CH.convs=r.convs||[];const n=r.sinLeer||0;$('#chatn').hidden=!n;$('#chatn').textContent=n;
+ if($('#t-chat').hidden)return;
+ $('#clist').innerHTML=CH.convs.length?CH.convs.map(c=>'<div class="card" data-cv="'+esc(c.id)+'" style="margin:0 0 8px;padding:10px;cursor:pointer;'+(CH.abierta===c.id?'outline:2px solid var(--blue);':'')+(c.cerrado?'opacity:.6;':'')+'"><div class="row" style="justify-content:space-between"><b>'+esc(c.nombre||'(sin nombre)')+'</b>'+(c.sinLeer?'<span class="pill" style="background:#dc2626">'+c.sinLeer+' nuevo'+(c.sinLeer>1?'s':'')+'</span>':'')+'</div><div class="small" style="color:'+(COL[c.tipo]||'#6b7280')+';font-weight:700">'+esc(c.etiqueta)+'</div><div class="small muted">'+esc(c.contacto||c.usuario||'')+' · '+fdt(c.actualizado)+'</div><div class="small" style="margin-top:4px;white-space:pre-wrap;overflow:hidden;max-height:3.2em">'+esc(c.ultimo)+'</div></div>').join(''):'<p class="muted small">Todavía no hay mensajes.</p>';
+ document.querySelectorAll('[data-cv]').forEach(d=>d.onclick=()=>abrirConv(d.dataset.cv));
+ if(CH.abierta)await abrirConv(CH.abierta,true)}
+async function abrirConv(id,silencio){CH.abierta=id;const r=await api('/chat/'+id);const c=r.conv;
+ $('#chead').innerHTML='<b>'+esc(c.nombre||'(sin nombre)')+'</b> · <span style="color:'+(COL[c.tipo]||'#6b7280')+';font-weight:700">'+esc(c.etiqueta)+'</span><br><span class="small muted">'+(c.origen==='pagina'?'Contacto: '+esc(c.contacto):'Escribe el usuario: '+esc(c.usuario||'—'))+'</span>';
+ const ms=r.mensajes||[];const nuevo=ms.length&&ms[ms.length-1].id!==CH.ult;CH.ult=ms.length?ms[ms.length-1].id:0;
+ $('#cthread').innerHTML=ms.map(m=>'<div style="max-width:85%;align-self:'+(m.de==='soporte'?'flex-end':'flex-start')+';background:'+(m.de==='soporte'?'#1d4ed8':'var(--card2,#1f2937)')+';border:1px solid var(--line);border-radius:12px;padding:8px 10px"><div style="white-space:pre-wrap;word-break:break-word">'+esc(m.texto)+'</div><div class="small muted" style="margin-top:2px">'+(m.de==='soporte'?'Soporte':'Cliente')+' · '+fdt(m.creado)+'</div></div>').join('');
+ if(nuevo||!silencio)$('#cthread').scrollTop=1e9;
+ $('#cform').hidden=false;$('#ccerrar').textContent=c.cerrado?'Reabrir':'Marcar como atendida';$('#ccerrar').dataset.cerrado=c.cerrado?'1':'';
+ if(!silencio)loadChat().catch(()=>{})}
+$('#csend').onclick=async()=>{const t=$('#ctext').value.trim();if(!t||!CH.abierta)return;try{await api('/chat/'+CH.abierta,{method:'POST',body:{texto:t}});$('#ctext').value='';await abrirConv(CH.abierta)}catch(e){bad(e.message)}};
+$('#ccerrar').onclick=async()=>{if(!CH.abierta)return;try{await api('/chat/'+CH.abierta+($('#ccerrar').dataset.cerrado?'/abrir':'/cerrar'),{method:'POST'});await loadChat()}catch(e){bad(e.message)}};
+$('#cborrar').onclick=async()=>{const b=$('#cborrar');if(b.dataset.sure!=='1'){b.dataset.sure='1';b.textContent='¿Seguro? Toque otra vez para borrarla';setTimeout(()=>{b.dataset.sure='';b.textContent='Borrar conversación'},4000);return}
+ try{await api('/chat/'+CH.abierta,{method:'DELETE'});CH.abierta=null;$('#cthread').innerHTML='';$('#cform').hidden=true;$('#chead').textContent='Elija una conversación.';b.dataset.sure='';b.textContent='Borrar conversación';await loadChat()}catch(e){bad(e.message)}};
+setInterval(()=>{if(!$('#app').hidden)loadChat().catch(()=>{})},15000);
 load().catch(()=>show(false));setInterval(()=>{if(!$('#app').hidden&&!$('#dlg').open)load().catch(()=>{})},60000);
 </script></body></html>`

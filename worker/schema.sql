@@ -126,3 +126,9 @@ CREATE TABLE IF NOT EXISTS sucursal_datos (
 
 -- Papelera del panel: talleres eliminados que se pueden restaurar; se borran solos a los 30 días.
 CREATE TABLE IF NOT EXISTS papelera (taller_id TEXT PRIMARY KEY, borrado TEXT NOT NULL);
+
+-- v61.53 Chat con soporte (visitantes de la página y talleres desde el programa)
+CREATE TABLE IF NOT EXISTS chat_conv (id TEXT PRIMARY KEY, token_hash TEXT, origen TEXT NOT NULL, taller_id TEXT, nombre TEXT NOT NULL DEFAULT '', contacto TEXT NOT NULL DEFAULT '', usuario TEXT NOT NULL DEFAULT '', creado TEXT NOT NULL, actualizado TEXT NOT NULL, sin_leer INTEGER NOT NULL DEFAULT 0, sin_leer_cliente INTEGER NOT NULL DEFAULT 0, cerrado INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS chat_msg (id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT NOT NULL, de TEXT NOT NULL, texto TEXT NOT NULL, creado TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_msg_conv ON chat_msg(conv_id, id);
+CREATE INDEX IF NOT EXISTS chat_conv_taller ON chat_conv(taller_id);
