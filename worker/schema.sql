@@ -132,3 +132,28 @@ CREATE TABLE IF NOT EXISTS chat_conv (id TEXT PRIMARY KEY, token_hash TEXT, orig
 CREATE TABLE IF NOT EXISTS chat_msg (id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT NOT NULL, de TEXT NOT NULL, texto TEXT NOT NULL, creado TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chat_msg_conv ON chat_msg(conv_id, id);
 CREATE INDEX IF NOT EXISTS chat_conv_taller ON chat_conv(taller_id);
+
+-- v61.53.3 — PRIMER MES COBRADO AL MOMENTO. Wompi hace el primer cobro de una suscripción
+-- un mes DESPUÉS de suscribirse, así que el primer mes se cobra con un enlace de pago único.
+-- base = desde cuándo cuentan los meses pagados (fin de la prueba o el día del pago);
+-- unicos = meses pagados con enlace único (primer mes y meses atrasados).
+-- pagado_hasta = base + (cobros de la suscripción + unicos) meses.
+CREATE TABLE IF NOT EXISTS cobro_base (
+  taller_id TEXT PRIMARY KEY,
+  base TEXT NOT NULL,
+  unicos INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS enlaces_unicos (
+  enlace_id TEXT PRIMARY KEY,           -- idEnlace de Wompi
+  taller_id TEXT NOT NULL,
+  tipo TEXT NOT NULL DEFAULT 'primer',  -- primer | mes
+  monto REAL NOT NULL DEFAULT 0,
+  url TEXT NOT NULL DEFAULT '',
+  token TEXT NOT NULL DEFAULT '',       -- para la página de regreso después de pagar
+  base_propuesta TEXT,                  -- fin de la prueba que mandó la app (solo primer mes)
+  creado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  pagado_ref TEXT,                      -- IdTransaccion aprobada (no se procesa dos veces)
+  pagado_en TEXT
+);
+CREATE INDEX IF NOT EXISTS enlaces_unicos_taller ON enlaces_unicos(taller_id, creado);
+CREATE UNIQUE INDEX IF NOT EXISTS enlaces_unicos_token ON enlaces_unicos(token);

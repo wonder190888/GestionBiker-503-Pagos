@@ -15,7 +15,7 @@
 import { rutaVisitante, rutaTaller, rutaPanel } from './chat.js'
 import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, effectiveCaps, planFromEdition } from './plans.js'
 import { signLicense, sha256Hex, safeEqual, makeSession, checkSession } from './crypto.js'
-import { wompiConfigured, createRecurringLink, updateRecurringLink, disableRecurringLink, listSubscriptions, validWebhook } from './wompi.js'
+import { wompiConfigured, createRecurringLink, updateRecurringLink, disableRecurringLink, listSubscriptions, validWebhook, createPaymentLink, approvedPayment } from './wompi.js'
 import { PANEL_HTML } from './panel.js'
 import { appEmpresa, syncPush, syncPull, adminEmpresas, adminEmpresaAction, empresaInfo, cobertura, guardarNombreSucursal, empresaDe } from './empresas.js'
 
@@ -55,6 +55,12 @@ async function event(env, tallerId, tipo, detalle) {
 }
 const getTaller = (env, id) => env.DB.prepare('SELECT * FROM talleres WHERE id = ?').bind(id).first()
 const getTallerPanel = (env, id) => env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id WHERE t.id = ?').bind(id).first()
+// v61.53.3 — base de los meses pagados (ver cobro_base en schema.sql).
+const getBase = (env, id) => env.DB.prepare('SELECT * FROM cobro_base WHERE taller_id = ?').bind(id).first().catch(() => null)
+async function setBase(env, id, base, unicos) {
+  await env.DB.prepare('INSERT INTO cobro_base (taller_id, base, unicos) VALUES (?, ?, ?) ON CONFLICT(taller_id) DO UPDATE SET base = excluded.base, unicos = excluded.unicos').bind(id, base, unicos).run()
+}
+const vigente = x => !!(x && x.pagado_hasta && Date.parse(x.pagado_hasta) > Date.now())
 const OPC_BOOL = ['whatsappPlus', 'asistente'], OPC_NUM = ['dispositivos', 'rolesExtra', 'rolesPropios']
 
 // --------------------------- licencia firmada ----------------------------
@@ -65,7 +71,8 @@ async function licenseFor(env, t, P, cob) {
   // v2: si la empresa paga en UN SOLO PAGO, esta sucursal vence cuando vence la casa matriz.
   const m = cob && cob.matriz
   const fuente = m && t.estado !== 'suspendido' ? m : t
-  const managed = MANAGED.includes(fuente.estado)
+  // v61.53.3: quien ya pagó su primer mes queda administrado aunque todavía no termine la suscripción.
+  const managed = MANAGED.includes(fuente.estado) || !!(await getBase(env, fuente.id))
   let hasta = fuente.pagado_hasta || null
   if (t.estado === 'suspendido' || fuente.estado === 'suspendido') hasta = nowIso()
   const payload = {
@@ -75,7 +82,7 @@ async function licenseFor(env, t, P, cob) {
   return { token: await signLicense(env, payload), payload }
 }
 
-function publicSubscription(t, P, cob) {
+function publicSubscription(t, P, cob, base = null) {
   const plan = P[t.plan] || P.basico
   const m = cob && cob.matriz
   return {
@@ -87,6 +94,8 @@ function publicSubscription(t, P, cob) {
     // v2: forma de pago de la empresa y si esta sucursal la paga la casa matriz.
     formaPago: cob ? cob.cond.formaPago : null,
     pagadaPorMatriz: !!m, matriz: m ? (m.nombre || 'Casa matriz') : '',
+    // v61.53.3: 1) se paga el primer mes al momento; 2) se activa el cobro automático de cada mes.
+    primerMesPagado: !!base && vigente(t), paso: t.estado === 'suscrito' ? 0 : (base && vigente(t) ? 2 : 1),
   }
 }
 
@@ -145,7 +154,10 @@ export async function refreshTaller(env, t) {
       alerta = `Wompi hizo ${nuevos} cobro(s) DESPUÉS de cancelar (${now.slice(0, 10)}). Revise en Wompi y reembolse si corresponde. Se dio el tiempo pagado.`
       await event(env, t.id, 'alerta', alerta)
     } else await event(env, t.id, 'pago', `${nuevos} cobro(s) nuevo(s) de $${monto.toFixed(2)}. Total de cobros: ${n}.`)
-    hasta = maxIso(hasta, new Date(Date.parse(addMonths(inicio, n)) + MARGIN_DAYS * DAY).toISOString())
+    // v61.53.3: con primer mes cobrado aparte, los meses cuentan desde la base: base + (cobros + pagos únicos).
+    const b = await getBase(env, t.id)
+    const meses = b ? addMonths(b.base, n + (b.unicos || 0)) : addMonths(inicio, n)
+    hasta = maxIso(hasta, new Date(Date.parse(meses) + MARGIN_DAYS * DAY).toISOString())
   }
   await env.DB.prepare(`UPDATE talleres SET estado = ?, pagos_contados = ?, inicio_suscripcion = ?, wompi_suscripcion_id = ?, wompi_estado = ?,
       pagado_hasta = ?, alerta = ?, revisado = ? WHERE id = ?`)
@@ -197,12 +209,13 @@ async function appSync(env, t, b = {}) {
     .bind(info.nombre, info.telefono, info.email, info.version, nowIso(), t.id).run()
   // Si lleva más de una hora sin revisar Wompi, se revisa ahora.
   if (t.wompi_enlace_id && (!t.revisado || Date.now() - Date.parse(t.revisado) > 3600e3)) t = await refreshTaller(env, t)
+  await revisarUnicos(env, t.id).catch(() => {})
   t = await getTaller(env, t.id)
   const P = await plans(env)
   const cob = await cobertura(env, t.id)
   const lic = await licenseFor(env, t, P, cob)
   const emp = await empresaInfo(env, t)
-  return json({ license: lic.token, suscripcion: publicSubscription(t, P, cob), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env),
+  return json({ license: lic.token, suscripcion: publicSubscription(t, P, cob, await getBase(env, t.id)), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env),
     empresa: emp.empresa ? { id: emp.empresa.id, nombre: emp.empresa.nombre, formaPago: emp.empresa.formaPago, maxSucursales: emp.empresa.maxSucursales } : null,
     sucursal: emp.miSucursal })
 }
@@ -231,37 +244,19 @@ async function switchPlan(env, t, plan, origen) {
   return getTaller(env, t.id)
 }
 
-async function appSubscribe(env, t, req) {
-  if (!wompiConfigured(env)) return err(503, 'Los pagos en línea todavía no están configurados. Contacte a Soporte.')
-  if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
-  if (t.estado === 'suscrito') {
-    // v61.49.4 — SUSCRITO PERO VENCIDO (Wompi no pudo cobrar: tarjeta rechazada, vencida…):
-    // se le abre la página de Wompi de SU enlace para que se suscriba con otra tarjeta y pague.
-    // Primero se pregunta a Wompi por si el cobro ya entró.
-    const vencido = (x) => !x.pagado_hasta || Date.parse(x.pagado_hasta) < Date.now()
-    if (vencido(t)) { try { t = await refreshTaller(env, t) || t; t = await getTaller(env, t.id) || t } catch {} }
-    if (vencido(t) && t.wompi_enlace_url) {
-      await event(env, t.id, 'alerta', 'El taller está VENCIDO sin cobro de Wompi y abrió la página de pago para poner otra tarjeta. Si se suscribe de nuevo, cancele en Wompi la suscripción vieja para no cobrar doble.')
-      return json({ url: t.wompi_enlace_url, monto: t.wompi_monto || 0, renovar: true })
-    }
-    return err(409, 'Su suscripción está al día: Wompi cobra solo cada mes. Para cambiar de plan use «Cambiar de plan».')
-  }
-  const b = req ? await req.json().catch(() => ({})) : {}
-  if (b.plan === 'empresarial' && t.plan !== 'empresarial') return err(403, COTIZAR_MSG)
-  const cob = await cobertura(env, t.id)
-  if (cob && cob.matriz) return err(409, `Esta sucursal está incluida en el pago de la casa matriz (${cob.matriz.nombre || 'casa matriz'}). No necesita suscribirse aparte.`)
-  if (b.plan) { try { t = await switchPlan(env, t, String(b.plan), 'El taller, al suscribirse') } catch (e) { return err(e.status || 400, e.message) } }
-  const P = await plans(env)
+/** Origen público del servicio (para los avisos y la página de regreso de Wompi). */
+const origenDe = req => { try { return new URL(req.url).origin } catch { return '' } }
+const aleatorio = () => [...crypto.getRandomValues(new Uint8Array(18))].map(x => x.toString(16).padStart(2, '0')).join('')
+
+/** Enlace de suscripción mensual (cobro automático) del taller, creado o reutilizado. */
+async function enlaceRecurrente(env, t, P, monto) {
   const plan = P[t.plan] || P.basico
-  const monto = effectivePrice(t, P)
-  if (!(monto > 0)) return err(400, 'Su plan no tiene precio configurado. Contacte a Soporte.')
   const nombre = `Gestion Biker ${plan.nombre} - ${t.nombre || 'Taller'}`
-  const descripcion = `Licencia mensual de Gestion Biker +503, plan ${plan.nombre}, para ${t.nombre || 'el taller'}. Se cobra automáticamente cada mes con la tarjeta registrada. Puede cancelar en cualquier momento desde la app (Configuración → Mi suscripción).`
+  const descripcion = `Licencia mensual de Gestion Biker +503, plan ${plan.nombre}, para ${t.nombre || 'el taller'}. Se cobra automáticamente cada mes con la tarjeta registrada (el primer cobro automático es un mes después de suscribirse, cuando vence el mes ya pagado). Puede cancelar en cualquier momento desde la app (Configuración → Mi suscripción).`
   let url = t.wompi_enlace_url, id = t.wompi_enlace_id
   const reuse = id && t.estado === 'nuevo' && Math.abs((t.wompi_monto || 0) - monto) < 0.005
   if (!reuse) {
-    // Enlace NUEVO para este taller con su monto (el anterior, si existía, queda sin uso).
-    if (id && t.estado === 'nuevo') { try { await disableRecurringLink(env, fx(env), id) } catch {} }
+    if (id && (t.estado === 'nuevo' || t.estado === 'cancelado')) { try { await disableRecurringLink(env, fx(env), id) } catch {} }
     // Día de pago según la fecha de El Salvador (UTC-6): quien se suscribe de noche no queda con el día siguiente.
     const dia = Math.min(28, new Date(Date.now() - 6 * 3600_000).getUTCDate())
     const link = await createRecurringLink(env, fx(env), { nombre, monto, diaDePago: dia, descripcion })
@@ -271,7 +266,150 @@ async function appSubscribe(env, t, req) {
       .bind(id, url, monto, t.id).run()
     await event(env, t.id, 'enlace', `Enlace de suscripción creado por $${monto.toFixed(2)} al mes.`)
   }
-  return json({ url, monto })
+  return { url, monto }
+}
+
+/** Enlace de pago ÚNICO: «primer» (primer mes, cobra al momento) o «mes» (un mes atrasado). */
+async function enlaceUnico(env, t, P, monto, tipo, origen, basePropuesta = null) {
+  // Se reutiliza el último enlace sin pagar del mismo tipo y monto (menos de 2 días).
+  const prev = await env.DB.prepare('SELECT * FROM enlaces_unicos WHERE taller_id = ? AND tipo = ? AND pagado_ref IS NULL ORDER BY creado DESC LIMIT 1').bind(t.id, tipo).first()
+  if (prev && Math.abs(prev.monto - monto) < 0.005 && Date.now() - Date.parse(prev.creado) < 2 * DAY) {
+    if (basePropuesta) await env.DB.prepare('UPDATE enlaces_unicos SET base_propuesta = ? WHERE enlace_id = ?').bind(basePropuesta, prev.enlace_id).run()
+    return { url: prev.url, monto }
+  }
+  const plan = P[t.plan] || P.basico
+  const token = aleatorio()
+  const link = await createPaymentLink(env, fx(env), {
+    referencia: `gb-${tipo}-${t.id}-${Date.now()}`.slice(0, 100), monto,
+    nombre: `Gestion Biker ${plan.nombre} - ${tipo === 'primer' ? 'primer mes' : 'mes pendiente'} - ${t.nombre || 'Taller'}`,
+    descripcion: tipo === 'primer'
+      ? `Primer mes de la licencia de Gestion Biker +503, plan ${plan.nombre}. Después de pagar se abre la página para activar el cobro automático de los meses siguientes.`
+      : `Mes pendiente de la licencia de Gestion Biker +503, plan ${plan.nombre} (el cobro automático no pudo hacerse).`,
+    urlWebhook: origen + '/wompi/webhook', urlRedirect: origen + '/pago/listo?k=' + token,
+  })
+  await env.DB.prepare('INSERT INTO enlaces_unicos (enlace_id, taller_id, tipo, monto, url, token, base_propuesta) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(link.id, t.id, tipo, monto, link.url, token, basePropuesta).run()
+  await event(env, t.id, 'enlace', `Enlace de pago único (${tipo === 'primer' ? 'primer mes' : 'mes pendiente'}) por $${monto.toFixed(2)}.`)
+  return { url: link.url, monto }
+}
+
+/** Registra un pago único aprobado (una sola vez por transacción) y extiende la licencia. */
+async function procesarPagoUnico(env, row, tx) {
+  if (!row || row.pagado_ref || !tx) return false
+  if (tx.monto && tx.monto + 0.01 < row.monto) {
+    await event(env, row.taller_id, 'alerta', `Pago único con monto menor al esperado ($${tx.monto} de $${row.monto}). No se aplicó; revíselo en Wompi.`)
+    return false
+  }
+  const ya = await env.DB.prepare("SELECT id FROM pagos WHERE referencia = ?").bind('unico:' + tx.id).first()
+  const marca = await env.DB.prepare('UPDATE enlaces_unicos SET pagado_ref = ?, pagado_en = ? WHERE enlace_id = ? AND pagado_ref IS NULL').bind(tx.id, nowIso(), row.enlace_id).run()
+  if (ya || (marca && marca.meta && marca.meta.changes === 0)) return false
+  const t = await getTaller(env, row.taller_id)
+  if (!t) return false
+  await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+    .bind(t.id, row.monto, 'wompi', 'unico:' + tx.id, row.tipo === 'primer' ? 'Primer mes (pago único)' : 'Mes pendiente (pago único)').run()
+  const ahora = Date.now()
+  let hasta
+  if (row.tipo === 'primer') {
+    // Los meses cuentan desde el fin de la prueba (si todavía no terminó) o desde hoy: no se pierde la prueba.
+    const bp = Date.parse(row.base_propuesta || '')
+    const base = new Date(Number.isFinite(bp) && bp > ahora && bp < ahora + 70 * DAY ? bp : ahora).toISOString()
+    await setBase(env, t.id, base, 1)
+    hasta = maxIso(vigente(t) ? t.pagado_hasta : null, new Date(Date.parse(addMonths(base, 1)) + MARGIN_DAYS * DAY).toISOString())
+    await env.DB.prepare("UPDATE talleres SET pagado_hasta = ?, alerta = '', estado = CASE WHEN estado = 'cancelado' THEN 'nuevo' ELSE estado END WHERE id = ?").bind(hasta, t.id).run()
+    await event(env, t.id, 'pago', `Pagó el primer mes ($${row.monto.toFixed(2)}). Licencia hasta ${hasta.slice(0, 10)}. Falta activar el cobro automático.`)
+  } else {
+    let b = await getBase(env, t.id)
+    if (!b) b = { base: t.inicio_suscripcion || nowIso(), unicos: 0 } // suscriptor de antes del cambio
+    const unicos = (b.unicos || 0) + 1
+    await setBase(env, t.id, b.base, unicos)
+    hasta = maxIso(t.pagado_hasta, new Date(Date.parse(addMonths(b.base, (t.pagos_contados || 0) + unicos)) + MARGIN_DAYS * DAY).toISOString())
+    await env.DB.prepare("UPDATE talleres SET pagado_hasta = ?, alerta = '' WHERE id = ?").bind(hasta, t.id).run()
+    await event(env, t.id, 'pago', `Pagó un mes pendiente ($${row.monto.toFixed(2)}). Licencia hasta ${hasta.slice(0, 10)}.`)
+  }
+  return true
+}
+
+/** Revisa en Wompi los enlaces únicos sin pagar de los últimos 3 días (por si el aviso no llegó). */
+async function revisarUnicos(env, tallerId = null) {
+  if (!wompiConfigured(env)) return 0
+  const desde = new Date(Date.now() - 3 * DAY).toISOString()
+  const q = tallerId
+    ? env.DB.prepare('SELECT * FROM enlaces_unicos WHERE taller_id = ? AND pagado_ref IS NULL AND creado > ? ORDER BY creado DESC LIMIT 2').bind(tallerId, desde)
+    : env.DB.prepare('SELECT * FROM enlaces_unicos WHERE pagado_ref IS NULL AND creado > ? LIMIT 50').bind(desde)
+  const { results } = await q.all()
+  let n = 0
+  for (const row of results || []) {
+    try { if (await procesarPagoUnico(env, row, await approvedPayment(env, fx(env), row.enlace_id))) n++ } catch (e) { await event(env, row.taller_id, 'error_wompi', 'Revisar pago único: ' + (e.message || e)) }
+  }
+  return n
+}
+
+/** Página a la que vuelve el cliente después de pagar en Wompi. */
+async function paginaPagoListo(env, req) {
+  const k = String(new URL(req.url).searchParams.get('k') || '')
+  const pagina = (titulo, texto, boton = '') => new Response(`<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gestion Biker</title></head>
+<body style="margin:0;font-family:system-ui,Arial,sans-serif;background:#0f172a;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px">
+<div style="background:#fff;border-radius:16px;max-width:440px;padding:28px;text-align:center"><h1 style="font-size:22px;margin:0 0 10px">${titulo}</h1><p style="color:#475569;line-height:1.5">${texto}</p>${boton}</div></body></html>`,
+    { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } })
+  if (!/^[a-f0-9]{36}$/.test(k)) return pagina('Enlace no válido', 'Vuelva a la app Gestion Biker y abra Configuración → Mi suscripción.')
+  let row = await env.DB.prepare('SELECT * FROM enlaces_unicos WHERE token = ?').bind(k).first()
+  if (!row) return pagina('Enlace no válido', 'Vuelva a la app Gestion Biker y abra Configuración → Mi suscripción.')
+  if (!row.pagado_ref) {
+    try { await procesarPagoUnico(env, row, await approvedPayment(env, fx(env), row.enlace_id)) } catch {}
+    row = await env.DB.prepare('SELECT * FROM enlaces_unicos WHERE token = ?').bind(k).first()
+  }
+  if (!row.pagado_ref) return pagina('Todavía no vemos su pago', 'Si ya pagó, espere un minuto y recargue esta página. Si no, vuelva a la app Gestion Biker y toque de nuevo el botón de pago.')
+  if (row.tipo !== 'primer') return pagina('¡Pago recibido! ✅', 'Su licencia ya quedó al día. Vuelva a la app Gestion Biker: se actualiza sola en unos segundos.')
+  const t = await getTaller(env, row.taller_id)
+  if (!t || t.estado === 'suscrito') return pagina('¡Pago recibido! ✅', 'Su mes ya quedó pagado. Vuelva a la app Gestion Biker.')
+  try {
+    const P = await plans(env)
+    const r = await enlaceRecurrente(env, t, P, row.monto)
+    return new Response(null, { status: 302, headers: { location: r.url, 'cache-control': 'no-store' } })
+  } catch {
+    return pagina('¡Primer mes pagado! ✅', 'Ahora active el cobro automático de los meses siguientes: vuelva a la app Gestion Biker, Configuración → Mi suscripción, y toque «Activar cobro mensual».')
+  }
+}
+
+async function appSubscribe(env, t, req) {
+  if (!wompiConfigured(env)) return err(503, 'Los pagos en línea todavía no están configurados. Contacte a Soporte.')
+  if (t.estado === 'suspendido') return err(403, 'Su cuenta está suspendida. Contacte a Soporte.')
+  const origen = origenDe(req)
+  const P0 = await plans(env)
+  if (t.estado === 'suscrito') {
+    // SUSCRITO PERO VENCIDO (Wompi no pudo cobrar: tarjeta rechazada, vencida…). Wompi reintenta 3 veces el
+    // mismo día y si no, espera al mes siguiente; v61.53.3: se paga ESE mes con un enlace único (la suscripción
+    // sigue igual y el mes siguiente cobra solo un mes). Primero se pregunta a Wompi por si el cobro ya entró.
+    if (!vigente(t)) { try { t = await refreshTaller(env, t) || t; t = await getTaller(env, t.id) || t } catch {} }
+    if (!vigente(t)) {
+      const monto = t.wompi_monto || effectivePrice(t, P0)
+      try {
+        const r = await enlaceUnico(env, t, P0, monto, 'mes', origen)
+        await event(env, t.id, 'alerta', 'El taller está VENCIDO sin cobro de Wompi y abrió el pago del mes pendiente.')
+        return json({ ...r, renovar: true, paso: 0 })
+      } catch (e) { await event(env, t.id, 'error_wompi', String(e.message || e)); return err(502, 'No se pudo abrir el pago en Wompi en este momento. Intente de nuevo en unos minutos.') }
+    }
+    return err(409, 'Su suscripción está al día: Wompi cobra solo cada mes. Para cambiar de plan use «Cambiar de plan».')
+  }
+  const b = req ? await req.json().catch(() => ({})) : {}
+  if (b.plan === 'empresarial' && t.plan !== 'empresarial') return err(403, COTIZAR_MSG)
+  const cob = await cobertura(env, t.id)
+  if (cob && cob.matriz) return err(409, `Esta sucursal está incluida en el pago de la casa matriz (${cob.matriz.nombre || 'casa matriz'}). No necesita suscribirse aparte.`)
+  if (b.plan) { try { t = await switchPlan(env, t, String(b.plan), 'El taller, al suscribirse') } catch (e) { return err(e.status || 400, e.message) } }
+  const P = await plans(env)
+  const monto = effectivePrice(t, P)
+  if (!(monto > 0)) return err(400, 'Su plan no tiene precio configurado. Contacte a Soporte.')
+  try {
+    // Paso 2: ya pagó (primer mes o tiempo vigente de antes) → activar el cobro automático.
+    if ((await getBase(env, t.id)) && vigente(t)) return json({ ...(await enlaceRecurrente(env, t, P, monto)), paso: 2 })
+    // Paso 1: el primer mes se cobra al momento. La app manda hasta cuándo va su prueba para no perderla.
+    const fin = Date.parse(str(b.licenciaHasta, 40))
+    const basePropuesta = Number.isFinite(fin) && fin > Date.now() ? new Date(fin).toISOString() : null
+    return json({ ...(await enlaceUnico(env, t, P, monto, 'primer', origen, basePropuesta)), paso: 1 })
+  } catch (e) {
+    await event(env, t.id, 'error_wompi', String(e.message || e))
+    return err(502, String(e.message || 'No se pudo abrir el pago en Wompi.'))
+  }
 }
 
 /** Cambiar de plan con la suscripción activa: el enlace de Wompi pasa al monto del plan nuevo. */
@@ -285,19 +423,41 @@ async function appChangePlan(env, t, req) {
   if (t.plan === 'empresarial' && (await empresaDe(env, t.id))) return err(409, 'Este taller es sucursal de una empresa. Para bajar de plan contacte a Soporte (sus datos no se pierden).')
   const before = t
   t = await switchPlan(env, t, plan, 'El taller desde la app')
-  if (before.estado === 'suscrito' && t.wompi_enlace_id && wompiConfigured(env)) {
+  // Apps anteriores a 61.53.3 no saben abrir el enlace nuevo: con ellas se sigue cambiando el monto del enlace.
+  if (before.estado === 'suscrito' && t.wompi_enlace_id && wompiConfigured(env) && verNum(t.version) < verNum('61.53.3')) {
     const P = await plans(env)
     const monto = effectivePrice(t, P)
     try {
       await updateRecurringLink(env, fx(env), t.wompi_enlace_id, { nombre: `Gestion Biker ${P[plan].nombre} - ${t.nombre || 'Taller'}`, monto })
       await env.DB.prepare('UPDATE talleres SET wompi_monto = ?, alerta = ? WHERE id = ?')
-        .bind(monto, `Cambió al plan ${P[plan].nombre} ($${monto.toFixed(2)}/mes). Confirme en Wompi que el próximo cobro ya sale con ese monto.`, t.id).run()
+        .bind(monto, `Cambió al plan ${P[plan].nombre} ($${monto.toFixed(2)}/mes) desde una app vieja. Confirme en Wompi que el próximo cobro ya sale con ese monto.`, t.id).run()
     } catch (e) {
-      // No se pudo cambiar el cobro: se deja como estaba.
       await env.DB.prepare('UPDATE talleres SET plan = ?, precio = ? WHERE id = ?').bind(before.plan, before.precio, t.id).run()
       await event(env, t.id, 'error_wompi', 'No se pudo cambiar el monto en Wompi: ' + (e.message || e))
       return err(502, 'No se pudo cambiar el plan en Wompi en este momento. Intente más tarde.')
     }
+    return appSync(env, await getTaller(env, t.id))
+  }
+  if (before.estado === 'suscrito' && t.wompi_enlace_id && wompiConfigured(env)) {
+    // v61.53.3: Wompi no cambia el monto de una suscripción ya hecha: hay que desactivar el enlace viejo
+    // (deja de cobrar) y suscribirse en uno nuevo con el monto del plan nuevo. Lo ya pagado se conserva:
+    // los cobros nuevos cuentan desde el fin del tiempo pagado.
+    const P = await plans(env)
+    const monto = effectivePrice(t, P)
+    try { await disableRecurringLink(env, fx(env), t.wompi_enlace_id) } catch (e) {
+      await env.DB.prepare('UPDATE talleres SET plan = ?, precio = ? WHERE id = ?').bind(before.plan, before.precio, t.id).run()
+      await event(env, t.id, 'error_wompi', 'No se pudo desactivar el enlace viejo en Wompi: ' + (e.message || e))
+      return err(502, 'No se pudo cambiar el plan en Wompi en este momento. Intente más tarde.')
+    }
+    const base = vigente(t) ? t.pagado_hasta : nowIso()
+    await setBase(env, t.id, base, 0)
+    await env.DB.prepare("UPDATE talleres SET estado = 'nuevo', alerta = ? WHERE id = ?")
+      .bind(`Cambió al plan ${P[plan].nombre} ($${monto.toFixed(2)}/mes). Se desactivó el cobro anterior; falta que se suscriba en el enlace nuevo.`, t.id).run()
+    await event(env, t.id, 'plan', `Cambio de plan con suscripción: enlace viejo desactivado. Conserva lo pagado hasta ${String(t.pagado_hasta || '').slice(0, 10) || '—'}.`)
+    let url = ''
+    try { url = (await enlaceRecurrente(env, await getTaller(env, t.id), P, monto)).url } catch (e) { await event(env, t.id, 'error_wompi', String(e.message || e)) }
+    const data = await (await appSync(env, await getTaller(env, t.id))).json()
+    return json({ ...data, url, paso: 2 })
   }
   return appSync(env, await getTaller(env, t.id))
 }
@@ -311,8 +471,14 @@ async function appCancel(env, t) {
     }
   }
   const now = nowIso()
-  await env.DB.prepare("UPDATE talleres SET estado = 'cancelado', pagado_hasta = ? WHERE id = ?").bind(now, t.id).run()
-  await event(env, t.id, 'cancelado', 'El taller canceló su suscripción desde la app. Licencia cortada de inmediato.')
+  // v61.53.3: con el mes pagado por adelantado, al cancelar se conserva lo ya pagado (antes se cortaba de inmediato).
+  if (await getBase(env, t.id)) {
+    await env.DB.prepare("UPDATE talleres SET estado = 'cancelado' WHERE id = ?").bind(t.id).run()
+    await event(env, t.id, 'cancelado', `El taller canceló su suscripción desde la app. Conserva lo pagado hasta ${String(t.pagado_hasta || '').slice(0, 10) || '—'}.`)
+  } else {
+    await env.DB.prepare("UPDATE talleres SET estado = 'cancelado', pagado_hasta = ? WHERE id = ?").bind(now, t.id).run()
+    await event(env, t.id, 'cancelado', 'El taller canceló su suscripción desde la app. Licencia cortada de inmediato.')
+  }
   return appSync(env, await getTaller(env, t.id))
 }
 
@@ -711,10 +877,15 @@ async function route(req, env, ctx) {
       const raw = await req.text()
       const ok = await validWebhook(env, raw, req.headers.get('wompi_hash') || req.headers.get('wompi-hash'))
       if (!ok) { await event(env, '', 'webhook_invalido', 'Llegó un aviso con firma inválida (ignorado).'); return err(401, 'firma inválida') }
-      const job = refreshAll(env).catch(() => {})
+      // v61.53.3: si el aviso es de un enlace de pago único (primer mes / mes pendiente), se confirma en Wompi y se aplica.
+      let unico = null
+      try { const d = JSON.parse(raw); const id = d && d.EnlacePago && d.EnlacePago.Id; if (id !== undefined && id !== null) unico = await env.DB.prepare('SELECT * FROM enlaces_unicos WHERE enlace_id = ?').bind(String(id)).first() } catch {}
+      const job = (unico ? approvedPayment(env, fx(env), unico.enlace_id).then(tx => procesarPagoUnico(env, unico, tx)).catch(e => event(env, unico.taller_id, 'error_wompi', String(e.message || e))) : Promise.resolve())
+        .then(() => refreshAll(env)).catch(() => {})
       if (ctx && ctx.waitUntil) ctx.waitUntil(job); else await job
       return json({ ok: true })
     }
+    if (p === '/pago/listo' && M === 'GET') return paginaPagoListo(env, req)
     // Panel
     if (p === '/admin' && M === 'GET') return new Response(PANEL_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer' } })
     if (p === '/admin/api/login' && M === 'POST') return adminLogin(env, req)
@@ -746,5 +917,5 @@ async function route(req, env, ctx) {
 
 export default {
   fetch: handle,
-  async scheduled(_event, env, ctx) { ctx.waitUntil(refreshAll(env).then(() => vaciarPapelera(env)).catch(() => {})) },
+  async scheduled(_event, env, ctx) { ctx.waitUntil(refreshAll(env).then(() => revisarUnicos(env)).then(() => vaciarPapelera(env)).catch(() => {})) },
 }

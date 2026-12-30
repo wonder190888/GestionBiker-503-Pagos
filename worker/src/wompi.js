@@ -108,3 +108,28 @@ export async function validWebhook(env, rawBody, header) {
   const hex = [...new Uint8Array(sig)].map(x => x.toString(16).padStart(2, '0')).join('')
   return hex === String(header).trim().toLowerCase()
 }
+
+/** v61.53.3 — Enlace de pago ÚNICO (cobra en el momento): se usa para el primer mes y meses atrasados. */
+export async function createPaymentLink(env, fetchImpl, { referencia, monto, nombre, descripcion, urlWebhook, urlRedirect }) {
+  const out = await call(env, fetchImpl, 'POST', '/EnlacePago', {
+    identificadorEnlaceComercio: String(referencia).slice(0, 100),
+    monto: Math.round(Number(monto) * 100) / 100,
+    nombreProducto: String(nombre).slice(0, 200),
+    formaPago: { permitirTarjetaCreditoDebido: true, permitirPagoConPuntoAgricola: false, permitirPagoEnCuotasAgricola: false, permitirPagoEnBitcoin: false, permitePagoQuickPay: false },
+    infoProducto: { descripcionProducto: String(descripcion || '').slice(0, 1000) },
+    configuracion: { urlWebhook, ...(urlRedirect ? { urlRedirect } : {}), esMontoEditable: false, esCantidadEditable: false, cantidadPorDefecto: 1, notificarTransaccionCliente: true },
+    limitesDeUso: { cantidadMaximaPagosExitosos: 1 },
+  })
+  const id = out && (out.idEnlace ?? out.id)
+  const url = out && (out.urlEnlace || out.urlEnlaceLargo)
+  if (!id || !url) throw new Error('Wompi no devolvió el enlace de pago.')
+  return { id: String(id), url: String(url) }
+}
+
+/** Consulta un enlace único: devuelve la transacción APROBADA si la hay. */
+export async function approvedPayment(env, fetchImpl, id) {
+  const d = await call(env, fetchImpl, 'GET', '/EnlacePago/' + encodeURIComponent(id))
+  const lista = [...(Array.isArray(d && d.transacciones) ? d.transacciones : []), ...(d && d.transaccionCompra ? [d.transaccionCompra] : [])]
+  const ok = lista.find(x => x && (x.esAprobada === true || x.resultadoTransaccion === 0 || x.resultadoTransaccion === 'ExitosaAprobada') && x.idTransaccion)
+  return ok ? { id: String(ok.idTransaccion), monto: Number(ok.montoOriginal ?? ok.monto) || 0, fecha: ok.fechaTransaccion || null } : null
+}

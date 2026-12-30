@@ -28,7 +28,7 @@ const db = new DatabaseSync(':memory:')
 db.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'))
 
 // ---- Wompi simulado ----
-const W = { links: {}, subs: {}, calls: [], nextId: 1 }
+const W = { links: {}, subs: {}, pay: {}, calls: [], nextId: 1, payNext: 1 }
 async function fakeFetch(url, opt = {}) {
   const u = new URL(url)
   const body = opt.body ? (typeof opt.body === 'string' ? opt.body : opt.body.toString()) : ''
@@ -45,6 +45,16 @@ async function fakeFetch(url, opt = {}) {
     const b = JSON.parse(body); const id = String(W.nextId++)
     W.links[id] = { ...b, activo: true }
     return res({ idEnlace: id, urlEnlace: 'https://u.wompi.sv/R' + id, urlEnlaceLargo: 'x', estaProductivo: false })
+  }
+  // v61.53.3: enlaces de pago único (primer mes / mes pendiente)
+  if (u.pathname === '/EnlacePago' && opt.method === 'POST') {
+    const b = JSON.parse(body); const id = 'P' + (W.payNext++)
+    W.pay[id] = { ...b, tx: [] }
+    return res({ idEnlace: id, urlEnlace: 'https://u.wompi.sv/U' + id, urlQrCodeEnlace: 'q', estaProductivo: false })
+  }
+  if ((m = u.pathname.match(/^\/EnlacePago\/(\w+)$/)) && (opt.method || 'GET') === 'GET') {
+    const l = W.pay[m[1]]; if (!l) return res({}, 404)
+    return res({ idEnlace: m[1], transacciones: l.tx, cantidadPagosExitosos: l.tx.filter(x => x.esAprobada).length })
   }
   if ((m = u.pathname.match(/^\/EnlacePagoRecurrente\/(\w+)\/suscripciones$/))) return res(W.subs[m[1]] || [])
   if ((m = u.pathname.match(/^\/EnlacePagoRecurrente\/(\w+)$/))) {
@@ -97,12 +107,38 @@ ok(st.talleres.length === 1 && st.planes.empresarial.mecanicos === 5 && st.plane
 r = await admin('PUT', '/talleres/' + IID, { plan: 'profesional', precio: 30, extras: { mecanicos: 2 }, costoExtras: 5 })
 ok(r.body.taller.precioEfectivo === 35 && r.body.taller.caps.mecanicos === 6, 'precio propio ($30) + extras ($5) y 2 mecánicos extra')
 
-// 3) Suscribirse
+// 3) Suscribirse — v61.53.3: PASO 1, el primer mes se cobra al momento con un enlace ÚNICO
+const finPrueba = new Date(Date.now() + 10 * 86400e3).toISOString()
+r = await call('POST', '/v1/subscribe', { licenciaHasta: finPrueba }, auth)
+ok(r.status === 200 && r.body.paso === 1 && r.body.url === 'https://u.wompi.sv/UP1' && W.pay.P1.monto === 35, 'paso 1: enlace de pago único por el primer mes con el monto de ESE taller')
+ok(/\/wompi\/webhook$/.test(W.pay.P1.configuracion.urlWebhook) && /\/pago\/listo\?k=[a-f0-9]{36}$/.test(W.pay.P1.configuracion.urlRedirect) && W.pay.P1.limitesDeUso.cantidadMaximaPagosExitosos === 1, 'el enlace avisa al servicio, vuelve a la página de «listo» y acepta un solo pago')
+ok(Object.keys(W.links).length === 0, 'todavía NO se crea la suscripción mensual')
+r = await call('POST', '/v1/subscribe', { licenciaHasta: finPrueba }, auth)
+ok(W.payNext === 2 && r.body.url === 'https://u.wompi.sv/UP1', 'pedir otra vez reutiliza el mismo enlace de pago')
+L = decode((await call('POST', '/v1/sync', {}, auth)).body.license)
+ok(!L.p.managed, 'sin pagar, la app sigue con su prueba')
+// Paga: llega el aviso de Wompi (firmado) del enlace único
+W.pay.P1.tx.push({ idTransaccion: 'TX1', esAprobada: true, resultadoTransaccion: 0, monto: 35, montoOriginal: 35, fechaTransaccion: new Date().toISOString() })
+{ const rawP = JSON.stringify({ IdTransaccion: 'TX1', ResultadoTransaccion: 'ExitosaAprobada', Monto: 35, EnlacePago: { Id: 'P1', IdentificadorEnlaceComercio: 'gb-primer-x' } })
+  const sig = createHmac('sha256', 'SECRETO').update(rawP).digest('hex')
+  ok((await call('POST', '/wompi/webhook', rawP, { wompi_hash: sig })).status === 200, 'aviso del pago único aceptado')
+  await call('POST', '/wompi/webhook', rawP, { wompi_hash: sig }) }
+st = (await admin('GET', '/estado')).body
+ok(st.pagos.length === 1 && st.pagos[0].monto === 35 && /Primer mes/.test(st.pagos[0].nota), 'el primer mes queda registrado UNA sola vez (aunque el aviso llegue dos veces)')
+r = await call('POST', '/v1/sync', {}, auth)
+L = decode(r.body.license)
+const base1 = Date.parse(finPrueba)
+ok(L.p.managed && Math.abs(Date.parse(L.p.hasta) - (Date.parse(addMonths(finPrueba, 1)) + 3 * 86400e3)) < 2000, 'pagado: un mes contado DESDE EL FIN DE LA PRUEBA (no pierde días de prueba)')
+ok(r.body.suscripcion.paso === 2 && r.body.suscripcion.primerMesPagado, 'la app sabe que falta el paso 2 (cobro automático)')
+// Vuelve de Wompi a la página «listo»: se crea su suscripción mensual y lo lleva a ella
+{ const k = W.pay.P1.configuracion.urlRedirect.split('k=')[1]
+  const rr = await worker.fetch(new Request(BASE + '/pago/listo?k=' + k), env, { waitUntil: p => p })
+  ok(rr.status === 302 && rr.headers.get('location') === 'https://u.wompi.sv/R1' && W.links['1'].monto === 35, 'después de pagar, lo lleva a activar el cobro mensual')
+  ok(W.links['1'].diaDePago >= 1 && W.links['1'].diaDePago <= 28 && W.links['1'].idAplicativo === 'APP', 'día de pago válido y aplicativo correcto')
+  const malo = await worker.fetch(new Request(BASE + '/pago/listo?k=' + 'f'.repeat(36)), env, {})
+  ok(malo.status === 200 && /no válido/.test(await malo.text()), 'un enlace de regreso falso no hace nada') }
 r = await call('POST', '/v1/subscribe', {}, auth)
-ok(r.status === 200 && r.body.url.startsWith('https://u.wompi.sv/') && W.links['1'].monto === 35, 'enlace recurrente de Wompi con el monto de ESE taller')
-ok(W.links['1'].diaDePago >= 1 && W.links['1'].diaDePago <= 28 && W.links['1'].idAplicativo === 'APP', 'día de pago válido y aplicativo correcto')
-r = await call('POST', '/v1/subscribe', {}, auth)
-ok(W.nextId === 2, 'pedir otra vez reutiliza el mismo enlace')
+ok(r.body.paso === 2 && r.body.url === 'https://u.wompi.sv/R1' && W.nextId === 2, 'paso 2 desde la app: el mismo enlace de suscripción')
 
 // 4) Se afilia (aún sin cobro)
 const inicio = new Date(Date.now() - 2 * 3600e3).toISOString()
@@ -111,7 +147,7 @@ db.prepare("UPDATE talleres SET revisado = NULL").run()
 r = await call('POST', '/v1/sync', {}, auth)
 L = decode(r.body.license)
 ok(r.body.suscripcion.estado === 'suscrito' && L.p.managed && L.p.estado === 'suscrito', 'al afiliarse queda «suscrito»')
-ok(Date.parse(L.p.hasta) > Date.now() + 2 * 86400e3, 'mientras llega el primer cobro tiene 3 días')
+ok(Math.abs(Date.parse(L.p.hasta) - (Date.parse(addMonths(finPrueba, 1)) + 3 * 86400e3)) < 2000, 'al afiliarse conserva el mes ya pagado')
 ok(L.p.nivel === 3 && L.p.caps.mecanicos === 6 && L.p.caps.admins === 2, 'la licencia trae nivel y topes')
 
 // v61.49.4: suscrito y al día → no deja pagar otra vez; suscrito y VENCIDO (Wompi no cobró) → abre su página de Wompi
@@ -119,16 +155,16 @@ ok((await call('POST', '/v1/subscribe', {}, auth)).status === 409, 'suscrito al 
 { const antes = db.prepare('SELECT pagado_hasta FROM talleres WHERE id = ?').get(IID).pagado_hasta
   db.prepare('UPDATE talleres SET pagado_hasta = ? WHERE id = ?').run(new Date(Date.now() - 86400e3).toISOString(), IID)
   const rv = await call('POST', '/v1/subscribe', {}, auth)
-  ok(rv.status === 200 && rv.body.renovar === true && /^https?:/.test(rv.body.url || ''), 'suscrito VENCIDO sin cobro: le abre la página de Wompi para poner otra tarjeta')
+  ok(rv.status === 200 && rv.body.renovar === true && rv.body.url === 'https://u.wompi.sv/UP2' && W.pay.P2.monto === 35, 'suscrito VENCIDO sin cobro: paga ESE mes con un enlace único')
   db.prepare('UPDATE talleres SET pagado_hasta = ? WHERE id = ?').run(antes, IID) }
 // 5) Primer cobro
 W.subs['1'][0].pagosRealizados = 1
 db.prepare("UPDATE talleres SET revisado = NULL").run()
 L = decode((await call('POST', '/v1/sync', {}, auth)).body.license)
-const esperado = Date.parse(addMonths(inicio, 1)) + 3 * 86400e3
-ok(Math.abs(Date.parse(L.p.hasta) - esperado) < 1000, 'cada cobro da un mes (+3 días de margen)')
+const esperado = Date.parse(addMonths(finPrueba, 2)) + 3 * 86400e3
+ok(Math.abs(Date.parse(L.p.hasta) - esperado) < 2000, 'el primer cobro automático da el SEGUNDO mes (+3 días de margen)')
 st = (await admin('GET', '/estado')).body
-ok(st.pagos.length === 1 && st.pagos[0].monto === 35, 'el cobro queda registrado')
+ok(st.pagos.length === 2 && st.pagos.every(p => p.monto === 35), 'el cobro queda registrado')
 
 // 6) Webhook (firma) y revisión automática
 W.subs['1'][0].pagosRealizados = 2
@@ -137,7 +173,7 @@ ok((await call('POST', '/wompi/webhook', raw, { wompi_hash: 'malo' })).status ==
 r = await call('POST', '/wompi/webhook', raw, { wompi_hash: createHmac('sha256', 'SECRETO').update(raw).digest('hex') })
 ok(r.status === 200, 'aviso de Wompi válido')
 st = (await admin('GET', '/estado')).body
-ok(st.talleres[0].pagos === 2 && st.pagos.length === 2, 'el aviso renueva la licencia sola (2 cobros)')
+ok(st.talleres[0].pagos === 2 && st.pagos.length === 3, 'el aviso renueva la licencia sola (2 cobros + primer mes)')
 
 // 7) Cambio de precio con suscripción activa
 r = await admin('PUT', '/talleres/' + IID, { precio: 40 })
@@ -147,7 +183,7 @@ ok(W.links['1'].monto === 45 && /Wompi/.test(r.body.aviso), 'cambiar el precio a
 r = await call('POST', '/v1/cancel', {}, auth)
 L = decode(r.body.license)
 ok(W.links['1'].activo === false, 'cancelar desactiva el cobro en Wompi')
-ok(L.p.estado === 'cancelado' && Date.parse(L.p.hasta) <= Date.now() + 1000, 'cancelar corta la licencia de inmediato')
+ok(L.p.estado === 'cancelado' && Date.parse(L.p.hasta) > Date.now() + 30 * 86400e3, 'cancelar conserva lo ya pagado por adelantado')
 ok((await call('POST', '/v1/cancel', {}, auth)).status === 409, 'no se puede cancelar dos veces')
 
 // 9) Cobro después de cancelar → alerta
@@ -159,7 +195,7 @@ ok(/DESPUÉS de cancelar/.test(st.talleres[0].alerta), 'si Wompi cobra después 
 
 // 10) Volver a suscribirse
 r = await call('POST', '/v1/subscribe', {}, auth)
-ok(r.status === 200 && W.links['2'] && W.links['2'].monto === 45, 'puede volver a suscribirse (enlace nuevo)')
+ok(r.status === 200 && r.body.paso === 2 && W.links['2'] && W.links['2'].monto === 45, 'puede volver a suscribirse (enlace nuevo; ya tiene tiempo pagado)')
 
 // 11) Manual, suspensión, revincular
 r = await admin('PUT', '/talleres/' + IID, { estado: 'manual', agregarDias: 30, pagoManual: { monto: 45 } })
@@ -205,13 +241,19 @@ const emp = r.body.planes.find(x => x.key === 'empresarial')
 ok(emp.precio === null && emp.cotizar === true, 'v2: el plan Empresarial llega SIN precio (cotizar)')
 ok((await call('POST', '/v1/change-plan', { plan: 'empresarial' }, AUTH2)).status === 403, 'v2: el taller no puede pasarse solo a Empresarial')
 ok([403, 409].includes((await call('POST', '/v1/subscribe', { plan: 'empresarial' }, AUTH2)).status) && (await admin('GET', '/estado')).body.talleres[0].plan !== 'empresarial', 'v2: tampoco suscribirse solo al Empresarial')
+await call('POST', '/v1/sync', { version: '61.53.3' }, AUTH2)
 r = await call('POST', '/v1/change-plan', { plan: 'profesional' }, AUTH2)
-ok(r.status === 200 && W.links[String(n0)].monto === 40 && decode(r.body.license).p.nivel === 3, 'suscrito: cambia a Profesional y Wompi pasa a $40')
+const n1 = String(Number(n0) + 1)
+ok(r.status === 200 && W.links[String(n0)].activo === false && W.links[n1] && W.links[n1].monto === 40 && r.body.url === 'https://u.wompi.sv/R' + n1 && decode(r.body.license).p.nivel === 3, 'suscrito: cambia a Profesional → se desactiva el cobro viejo y sale un enlace nuevo de $40')
+ok(decode(r.body.license).p.managed && Date.parse(decode(r.body.license).p.hasta) > Date.now(), 'al cambiar de plan conserva lo ya pagado')
+W.subs[n1] = [{ id: 'S10', fechaCreacion: new Date().toISOString(), fechaInicio: new Date().toISOString(), monto: 40, pagosRealizados: 0, estado: 1 }]
+db.prepare("UPDATE talleres SET revisado = NULL").run()
+await call('POST', '/v1/sync', { version: '61.48.4' }, AUTH2)
 st = (await admin('GET', '/estado')).body
 ok(/Profesional/.test(st.talleres[0].alerta) && st.talleres.length === 1, 'el dueño recibe aviso y NO se crea otro taller')
 // 11b) El cliente cancela desde la PÁGINA DE WOMPI (no desde la app)
 {
-  W.subs[String(n0)][0].estado = 0; W.subs[String(n0)][0].estadoDescripcion = 'Cancelada'
+  W.subs[n1][0].estado = 0; W.subs[n1][0].estadoDescripcion = 'Cancelada'
   db.prepare("UPDATE talleres SET revisado = NULL").run()
   const antes = (await admin('GET', '/estado')).body.talleres[0]
   await call('POST', '/v1/sync', { version: '61.48.4' }, AUTH2)
