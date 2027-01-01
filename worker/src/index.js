@@ -75,9 +75,12 @@ async function licenseFor(env, t, P, cob) {
   const managed = MANAGED.includes(fuente.estado) || !!(await getBase(env, fuente.id))
   let hasta = fuente.pagado_hasta || null
   if (t.estado === 'suspendido' || fuente.estado === 'suspendido') hasta = nowIso()
+  // v61.53.4: fin de la prueba puesto por el dueño en el panel (la app lo aplica mientras no esté administrada).
+  const pf = managed ? null : await env.DB.prepare('SELECT hasta FROM prueba_forzada WHERE taller_id = ?').bind(t.id).first().catch(() => null)
   const payload = {
     v: 1, iid: t.id, managed, estado: fuente.estado, plan: t.plan, nivel: plan.nivel, caps,
     hasta: managed ? hasta : null, precio: m ? 0 : effectivePrice(t, P), emitida: nowIso(),
+    ...(pf && pf.hasta ? { pruebaHasta: pf.hasta } : {}),
   }
   return { token: await signLicense(env, payload), payload }
 }
@@ -591,7 +594,7 @@ function tallerOut(t, P) {
     precio: t.precio, costoExtras: t.costo_extras || 0, extras, precioEfectivo: effectivePrice(t, P), caps: effectiveCaps(t, P),
     estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: t.pagos_contados || 0, enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
     wompiEstado: t.wompi_estado, alerta: t.alerta || '', notas: t.notas || '', creado: t.creado, visto: t.visto, revisado: t.revisado,
-    vinculado: !!t.secret_hash, papelera: t.papelera || null, pruebaHasta: t.prueba_hasta || null,
+    vinculado: !!t.secret_hash, papelera: t.papelera || null, pruebaHasta: t.prueba_hasta || null, pruebaForzada: t.prueba_forzada || null,
     opciones: (() => { try { return JSON.parse(t.opciones_data || '{}') } catch { return {} } })(), opcionesFecha: t.opciones_fecha || null,
   }
 }
@@ -609,7 +612,7 @@ async function ultimaVersionPublicada() {
 
 async function adminState(env) {
   const P = await plans(env)
-  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, tp.hasta AS prueba_hasta FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id ORDER BY t.creado DESC').all()
+  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, COALESCE(pf.hasta, tp.hasta) AS prueba_hasta, pf.hasta AS prueba_forzada FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id LEFT JOIN prueba_forzada pf ON pf.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
   return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ultimaVersion: await ultimaVersionPublicada(), ...(await adminEmpresas(env)) })
@@ -777,6 +780,22 @@ async function adminBorrarDefinitivo(env, ids) {
   return json({ ok: true, borrados, saltados })
 }
 
+/** v61.53.4 — Panel: el dueño pone hasta cuándo va la PRUEBA de un taller (p. ej. 1 día para probar el cobro). */
+async function adminPrueba(env, id, req) {
+  const t = await getTaller(env, id)
+  if (!t) return err(404, 'Taller no encontrado.')
+  const b = await req.json().catch(() => ({}))
+  if (b.quitar) { await env.DB.prepare('DELETE FROM prueba_forzada WHERE taller_id = ?').bind(id).run(); await event(env, id, 'panel', 'Panel: se quitó el fin de prueba puesto a mano.'); return json({ ok: true }) }
+  let hasta = NaN
+  if (b.dias !== undefined && b.dias !== null && b.dias !== '') { const d = Number(b.dias); if (Number.isFinite(d) && d >= 0 && d <= 366) hasta = Date.now() + d * DAY }
+  else hasta = Date.parse(str(b.hasta, 40))
+  if (!Number.isFinite(hasta) || hasta > Date.now() + 366 * DAY) return err(400, 'Fecha o días no válidos (de 0 a 366 días).')
+  const iso = new Date(hasta).toISOString()
+  await env.DB.prepare('INSERT INTO prueba_forzada (taller_id, hasta) VALUES (?, ?) ON CONFLICT(taller_id) DO UPDATE SET hasta = excluded.hasta, puesto = excluded.puesto').bind(id, iso).run()
+  await event(env, id, 'panel', `Panel: la prueba termina el ${iso.slice(0, 16).replace('T', ' ')} (UTC). La app lo aplica al conectarse.`)
+  return json({ ok: true, hasta: iso })
+}
+
 async function adminRestaurarTaller(env, id) {
   await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(id).run()
   await event(env, id, 'panel', 'Panel: se sacó de la papelera.')
@@ -933,6 +952,7 @@ async function route(req, env, ctx) {
       if (m && M === 'POST' && m[2] === '/cancelar') return adminCancel(env, m[1])
       if (m && M === 'DELETE' && !m[2]) return adminDeleteTaller(env, m[1])
       if (m && M === 'POST' && m[2] === '/restaurar') return adminRestaurarTaller(env, m[1])
+      { const mp = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/prueba$/); if (mp && M === 'POST') return adminPrueba(env, mp[1], req) }
       if (p === '/admin/api/papelera/borrar' && M === 'POST') { const b = await req.json().catch(() => ({})); return adminBorrarDefinitivo(env, b.ids) }
       const ms = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/soporte$/)
       if (ms && M === 'POST') return adminCodigoSoporte(env, ms[1])

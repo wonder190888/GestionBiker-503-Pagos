@@ -373,6 +373,15 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
     ok(r.status === 410 && !(await admin('GET', '/estado')).body.talleres.find(t => t.id === IID9), 'borrar ya: el taller borrado no vuelve a aparecer solo')
     r = await call('POST', '/v1/register', { installId: 'inst-prueba-fecha', secret: 'p'.repeat(40), nombre: 'Taller en prueba', licenciaHasta: '2027-02-15T00:00:00.000Z' })
     ok((await admin('GET', '/estado')).body.talleres.find(t => t.id === 'inst-prueba-fecha').pruebaHasta === '2027-02-15T00:00:00.000Z', 'panel: guarda hasta cuándo va la prueba')
+    r = await admin('POST', '/talleres/inst-prueba-fecha/prueba', { dias: 1 })
+    ok(r.status === 200 && Math.abs(Date.parse(r.body.hasta) - (Date.now() + 86400e3)) < 5000, 'prueba: el dueño la pone a 1 día desde el panel')
+    r = await call('POST', '/v1/register', { installId: 'inst-prueba-fecha', secret: 'p'.repeat(40), nombre: 'Taller en prueba', licenciaHasta: '2027-02-15T00:00:00.000Z' })
+    ok(!decode(r.body.license).p.managed && Math.abs(Date.parse(decode(r.body.license).p.pruebaHasta) - (Date.now() + 86400e3)) < 5000, 'prueba: la licencia le manda a la app el fin de prueba puesto por el dueño')
+    ok(Math.abs(Date.parse((await admin('GET', '/estado')).body.talleres.find(t => t.id === 'inst-prueba-fecha').pruebaHasta) - (Date.now() + 86400e3)) < 5000, 'prueba: el panel muestra la fecha puesta por el dueño (aunque la app mande otra)')
+    ok((await admin('POST', '/talleres/inst-prueba-fecha/prueba', { dias: 999 })).status === 400, 'prueba: no acepta más de 366 días')
+    await admin('POST', '/talleres/inst-prueba-fecha/prueba', { quitar: true })
+    r = await call('POST', '/v1/register', { installId: 'inst-prueba-fecha', secret: 'p'.repeat(40), nombre: 'Taller en prueba' })
+    ok(!decode(r.body.license).p.pruebaHasta, 'prueba: al quitarla vuelve a la prueba de la app')
     ok((await admin('POST', '/papelera/borrar', { ids: [] })).status === 400, 'borrar ya: sin selección no hace nada')
   }
   { // v61.52.5 código de soporte

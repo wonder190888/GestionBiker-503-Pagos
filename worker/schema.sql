@@ -171,3 +171,10 @@ CREATE TABLE IF NOT EXISTS taller_prueba (
   hasta TEXT NOT NULL,
   actualizado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+
+-- v61.53.4 — Fin de la prueba PUESTO POR EL DUEÑO desde el panel (manda sobre la prueba de la app).
+CREATE TABLE IF NOT EXISTS prueba_forzada (
+  taller_id TEXT PRIMARY KEY,
+  hasta TEXT NOT NULL,
+  puesto TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
