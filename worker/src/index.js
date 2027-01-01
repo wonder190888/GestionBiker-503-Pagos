@@ -57,6 +57,12 @@ const getTaller = (env, id) => env.DB.prepare('SELECT * FROM talleres WHERE id =
 const getTallerPanel = (env, id) => env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id WHERE t.id = ?').bind(id).first()
 // v61.53.3 — base de los meses pagados (ver cobro_base en schema.sql).
 const getBase = (env, id) => env.DB.prepare('SELECT * FROM cobro_base WHERE taller_id = ?').bind(id).first().catch(() => null)
+/** v61.53.4 — Pagos con enlace de una sola vez ya cobrados (primer mes y meses atrasados). */
+async function unicosPagados(env, id) {
+  const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM enlaces_unicos WHERE taller_id = ? AND pagado_ref IS NOT NULL').bind(id).first().catch(() => null)
+  return Number(r?.n || 0)
+}
+
 async function setBase(env, id, base, unicos) {
   await env.DB.prepare('INSERT INTO cobro_base (taller_id, base, unicos) VALUES (?, ?, ?) ON CONFLICT(taller_id) DO UPDATE SET base = excluded.base, unicos = excluded.unicos').bind(id, base, unicos).run()
 }
@@ -85,12 +91,12 @@ async function licenseFor(env, t, P, cob) {
   return { token: await signLicense(env, payload), payload }
 }
 
-function publicSubscription(t, P, cob, base = null) {
+function publicSubscription(t, P, cob, base = null, unicosPagados = 0) {
   const plan = P[t.plan] || P.basico
   const m = cob && cob.matriz
   return {
     estado: m ? m.estado : t.estado, plan: t.plan, planNombre: plan.nombre, precio: m ? 0 : effectivePrice(t, P), caps: effectiveCaps(t, P),
-    pagadoHasta: (m ? m.pagado_hasta : t.pagado_hasta) || null, pagos: t.pagos_contados || 0,
+    pagadoHasta: (m ? m.pagado_hasta : t.pagado_hasta) || null, pagos: (t.pagos_contados || 0) + unicosPagados, // v61.53.4: cuenta también el primer mes y los meses pagados aparte
     puedeSuscribirse: !m && t.estado !== 'suspendido' && t.estado !== 'suscrito',
     puedeCancelar: !m && t.estado === 'suscrito',
     enlace: !m && t.estado !== 'suscrito' && t.wompi_enlace_url && t.estado !== 'cancelado' ? t.wompi_enlace_url : '',
@@ -224,7 +230,7 @@ async function appSync(env, t, b = {}) {
   const cob = await cobertura(env, t.id)
   const lic = await licenseFor(env, t, P, cob)
   const emp = await empresaInfo(env, t)
-  return json({ license: lic.token, suscripcion: publicSubscription(t, P, cob, await getBase(env, t.id)), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env),
+  return json({ license: lic.token, suscripcion: publicSubscription(t, P, cob, await getBase(env, t.id), await unicosPagados(env, t.id)), planes: plansFor(t, P), pagosDisponibles: wompiConfigured(env),
     empresa: emp.empresa ? { id: emp.empresa.id, nombre: emp.empresa.nombre, formaPago: emp.empresa.formaPago, maxSucursales: emp.empresa.maxSucursales } : null,
     sucursal: emp.miSucursal })
 }
@@ -594,7 +600,7 @@ function tallerOut(t, P) {
   return {
     id: t.id, nombre: t.nombre, telefono: t.telefono, email: t.email, version: t.version, plan: t.plan,
     precio: t.precio, costoExtras: t.costo_extras || 0, extras, precioEfectivo: effectivePrice(t, P), caps: effectiveCaps(t, P),
-    estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: t.pagos_contados || 0, enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
+    estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: (t.pagos_contados || 0) + Number(t.unicos_pagados || 0), enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
     wompiEstado: t.wompi_estado, alerta: t.alerta || '', notas: t.notas || '', creado: t.creado, visto: t.visto, revisado: t.revisado,
     vinculado: !!t.secret_hash, papelera: t.papelera || null, pruebaHasta: t.prueba_hasta || null, pruebaForzada: t.prueba_forzada || null,
     opciones: (() => { try { return JSON.parse(t.opciones_data || '{}') } catch { return {} } })(), opcionesFecha: t.opciones_fecha || null,
@@ -614,7 +620,7 @@ async function ultimaVersionPublicada() {
 
 async function adminState(env) {
   const P = await plans(env)
-  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, COALESCE(pf.hasta, tp.hasta) AS prueba_hasta, pf.hasta AS prueba_forzada FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id LEFT JOIN prueba_forzada pf ON pf.taller_id = t.id ORDER BY t.creado DESC').all()
+  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, COALESCE(pf.hasta, tp.hasta) AS prueba_hasta, pf.hasta AS prueba_forzada, (SELECT COUNT(*) FROM enlaces_unicos eu WHERE eu.taller_id = t.id AND eu.pagado_ref IS NOT NULL) AS unicos_pagados FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id LEFT JOIN prueba_forzada pf ON pf.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
   return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ultimaVersion: await ultimaVersionPublicada(), ...(await adminEmpresas(env)) })
