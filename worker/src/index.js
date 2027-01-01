@@ -754,6 +754,24 @@ async function adminCodigoSoporte(env, id) {
   return json({ ok: true, codigo, vence })
 }
 
+/** v61.53.4 — Panel: borrar YA de la papelera (sin esperar los 30 días). Solo talleres que están en la papelera;
+ *  nunca uno con suscripción activa (Wompi le seguiría cobrando). Los pagos registrados se conservan como historial. */
+async function adminBorrarDefinitivo(env, ids) {
+  const lista = [...new Set((Array.isArray(ids) ? ids : []).map(String).filter(x => /^[\w-]{8,80}$/.test(x)))].slice(0, 200)
+  if (!lista.length) return err(400, 'No hay talleres seleccionados.')
+  const borrados = [], saltados = []
+  for (const id of lista) {
+    const r = await env.DB.prepare('SELECT p.taller_id, t.nombre, t.estado FROM papelera p LEFT JOIN talleres t ON t.id = p.taller_id WHERE p.taller_id = ?').bind(id).first()
+    if (!r) { saltados.push({ id, motivo: 'No está en la papelera.' }); continue }
+    if (r.estado === 'suscrito') { saltados.push({ id, nombre: r.nombre, motivo: 'Tiene suscripción activa en Wompi: cancélela primero.' }); continue }
+    if (!r.estado) { await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(id).run(); borrados.push(id); continue }
+    await borrarTallerDeVerdad(env, id, r.nombre)
+    await event(env, '', 'panel', `Panel: «${r.nombre || id}» se borró definitivamente desde la papelera.`).catch(() => {})
+    borrados.push(id)
+  }
+  return json({ ok: true, borrados, saltados })
+}
+
 async function adminRestaurarTaller(env, id) {
   await env.DB.prepare('DELETE FROM papelera WHERE taller_id = ?').bind(id).run()
   await event(env, id, 'panel', 'Panel: se sacó de la papelera.')
@@ -903,6 +921,7 @@ async function route(req, env, ctx) {
       if (m && M === 'POST' && m[2] === '/cancelar') return adminCancel(env, m[1])
       if (m && M === 'DELETE' && !m[2]) return adminDeleteTaller(env, m[1])
       if (m && M === 'POST' && m[2] === '/restaurar') return adminRestaurarTaller(env, m[1])
+      if (p === '/admin/api/papelera/borrar' && M === 'POST') { const b = await req.json().catch(() => ({})); return adminBorrarDefinitivo(env, b.ids) }
       const ms = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/soporte$/)
       if (ms && M === 'POST') return adminCodigoSoporte(env, ms[1])
       const mu = p.match(/^\/admin\/api\/talleres\/([\w-]{8,80})\/unir$/)

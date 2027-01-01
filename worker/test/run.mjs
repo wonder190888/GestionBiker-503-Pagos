@@ -359,6 +359,18 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   st = (await admin('GET', '/estado')).body
   ok(r.status === 200 && st.talleres.find(t => t.id === IID5)?.papelera, 'papelera: «eliminar» lo manda a la papelera (no se borra todavía)')
   ok((await admin('POST', '/talleres/' + IID5 + '/restaurar')).status === 200 && !(await admin('GET', '/estado')).body.talleres.find(t => t.id === IID5).papelera, 'papelera: se puede restaurar')
+  { // v61.53.4 borrar ya desde la papelera
+    const IID6 = 'inst-taller-0006'
+    await call('POST', '/v1/register', { installId: IID6, secret: 'k'.repeat(40), nombre: 'Taller Borrar', edition: 'basica' })
+    r = await admin('POST', '/papelera/borrar', { ids: [IID6] })
+    ok(r.status === 200 && r.body.borrados.length === 0 && r.body.saltados[0].motivo.includes('No está'), 'borrar ya: solo talleres que están en la papelera')
+    await admin('DELETE', '/talleres/' + IID6)
+    r = await admin('POST', '/papelera/borrar', { ids: [IID6, IID5] })
+    st = (await admin('GET', '/estado')).body
+    ok(r.status === 200 && r.body.borrados.includes(IID6) && !st.talleres.find(t => t.id === IID6), 'borrar ya: se borra definitivamente sin esperar los 30 días')
+    ok(st.talleres.find(t => t.id === IID5), 'borrar ya: no toca un taller que no está en la papelera')
+    ok((await admin('POST', '/papelera/borrar', { ids: [] })).status === 400, 'borrar ya: sin selección no hace nada')
+  }
   { // v61.52.5 código de soporte
     const r = await admin('POST', '/talleres/' + IID5 + '/soporte')
     const [b, sg] = String(r.body?.codigo || '').split('.')
