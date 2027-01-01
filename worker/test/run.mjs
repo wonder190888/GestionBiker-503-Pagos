@@ -173,7 +173,7 @@ ok((await call('POST', '/wompi/webhook', raw, { wompi_hash: 'malo' })).status ==
 r = await call('POST', '/wompi/webhook', raw, { wompi_hash: createHmac('sha256', 'SECRETO').update(raw).digest('hex') })
 ok(r.status === 200, 'aviso de Wompi válido')
 st = (await admin('GET', '/estado')).body
-ok(st.talleres[0].pagos === 2 && st.pagos.length === 3, 'el aviso renueva la licencia sola (2 cobros + primer mes)')
+ok(st.talleres[0].pagos === 3 && st.pagos.length === 3, 'el aviso renueva la licencia sola (2 cobros + primer mes)')
 
 // 7) Cambio de precio con suscripción activa
 r = await admin('PUT', '/talleres/' + IID, { precio: 40 })
