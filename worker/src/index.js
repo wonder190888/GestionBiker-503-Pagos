@@ -165,6 +165,7 @@ export async function refreshTaller(env, t) {
   await env.DB.prepare(`UPDATE talleres SET estado = ?, pagos_contados = ?, inicio_suscripcion = ?, wompi_suscripcion_id = ?, wompi_estado = ?,
       pagado_hasta = ?, alerta = ?, revisado = ? WHERE id = ?`)
     .bind(estado, Math.max(n, t.pagos_contados || 0), inicio, String(s.id || ''), Number.isFinite(Number(s.estado)) ? Number(s.estado) : null, hasta || null, alerta, now, t.id).run()
+  if (estado !== t.estado || nuevos > 0 || (hasta || null) !== (t.pagado_hasta || null)) await avisarNube(env, t.id) // v61.53.4
   return getTaller(env, t.id)
 }
 
@@ -334,6 +335,7 @@ async function procesarPagoUnico(env, row, tx) {
     await env.DB.prepare("UPDATE talleres SET pagado_hasta = ?, alerta = '' WHERE id = ?").bind(hasta, t.id).run()
     await event(env, t.id, 'pago', `Pagó un mes pendiente ($${row.monto.toFixed(2)}). Licencia hasta ${hasta.slice(0, 10)}.`)
   }
+  await avisarNube(env, row.taller_id) // v61.53.4: la nube se desbloquea al momento
   return true
 }
 
@@ -840,6 +842,16 @@ export async function vaciarPapelera(env, ahora = Date.now()) {
     n++
   }
   return n
+}
+
+/** v61.53.4 — Le avisa a la nube que revise ESTE taller ya (pagó, se suscribió o se borró). La nube no confía
+ *  en el aviso: solo se sincroniza con este servicio. Si el taller es de escritorio, no pasa nada. */
+async function avisarNube(env, id) {
+  try {
+    const nube = String(env.CLOUD_URL || 'https://app.gestionbiker.com').replace(/\/+$/, '')
+    const f = env.__fetch || fetch
+    await Promise.race([f(nube + '/api/licencia-aviso', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ iid: id }) }), new Promise(r => setTimeout(r, 4000))])
+  } catch {}
 }
 
 async function borrarTallerDeVerdad(env, id, nombre) {
