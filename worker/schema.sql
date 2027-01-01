@@ -157,3 +157,17 @@ CREATE TABLE IF NOT EXISTS enlaces_unicos (
 );
 CREATE INDEX IF NOT EXISTS enlaces_unicos_taller ON enlaces_unicos(taller_id, creado);
 CREATE UNIQUE INDEX IF NOT EXISTS enlaces_unicos_token ON enlaces_unicos(token);
+
+-- v61.53.4 — Talleres BORRADOS DEFINITIVAMENTE desde el panel: su instalación ya no puede volver a
+-- registrarse sola (la nube libera su dirección al recibir la respuesta 410).
+CREATE TABLE IF NOT EXISTS borrados (
+  install_id TEXT PRIMARY KEY,
+  fecha TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- v61.53.4 — Hasta cuándo va la PRUEBA de cada taller (la manda su app): el panel muestra «En prueba» y la fecha.
+CREATE TABLE IF NOT EXISTS taller_prueba (
+  taller_id TEXT PRIMARY KEY,
+  hasta TEXT NOT NULL,
+  actualizado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);

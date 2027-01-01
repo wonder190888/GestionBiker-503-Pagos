@@ -360,15 +360,19 @@ ok(r3.status === 503 || r3.status === 403, 'sin claves de Wompi no se ofrece pag
   ok(r.status === 200 && st.talleres.find(t => t.id === IID5)?.papelera, 'papelera: «eliminar» lo manda a la papelera (no se borra todavía)')
   ok((await admin('POST', '/talleres/' + IID5 + '/restaurar')).status === 200 && !(await admin('GET', '/estado')).body.talleres.find(t => t.id === IID5).papelera, 'papelera: se puede restaurar')
   { // v61.53.4 borrar ya desde la papelera
-    const IID6 = 'inst-taller-0006'
-    await call('POST', '/v1/register', { installId: IID6, secret: 'k'.repeat(40), nombre: 'Taller Borrar', edition: 'basica' })
-    r = await admin('POST', '/papelera/borrar', { ids: [IID6] })
+    const IID9 = 'inst-taller-0099'
+    await call('POST', '/v1/register', { installId: IID9, secret: 'k'.repeat(40), nombre: 'Taller Borrar', edition: 'basica' })
+    r = await admin('POST', '/papelera/borrar', { ids: [IID9] })
     ok(r.status === 200 && r.body.borrados.length === 0 && r.body.saltados[0].motivo.includes('No está'), 'borrar ya: solo talleres que están en la papelera')
-    await admin('DELETE', '/talleres/' + IID6)
-    r = await admin('POST', '/papelera/borrar', { ids: [IID6, IID5] })
+    await admin('DELETE', '/talleres/' + IID9)
+    r = await admin('POST', '/papelera/borrar', { ids: [IID9, IID5] })
     st = (await admin('GET', '/estado')).body
-    ok(r.status === 200 && r.body.borrados.includes(IID6) && !st.talleres.find(t => t.id === IID6), 'borrar ya: se borra definitivamente sin esperar los 30 días')
+    ok(r.status === 200 && r.body.borrados.includes(IID9) && !st.talleres.find(t => t.id === IID9), 'borrar ya: se borra definitivamente sin esperar los 30 días')
     ok(st.talleres.find(t => t.id === IID5), 'borrar ya: no toca un taller que no está en la papelera')
+    r = await call('POST', '/v1/register', { installId: IID9, secret: 'k'.repeat(40), nombre: 'Taller Borrar', edition: 'basica' })
+    ok(r.status === 410 && !(await admin('GET', '/estado')).body.talleres.find(t => t.id === IID9), 'borrar ya: el taller borrado no vuelve a aparecer solo')
+    r = await call('POST', '/v1/register', { installId: 'inst-prueba-fecha', secret: 'p'.repeat(40), nombre: 'Taller en prueba', licenciaHasta: '2027-02-15T00:00:00.000Z' })
+    ok((await admin('GET', '/estado')).body.talleres.find(t => t.id === 'inst-prueba-fecha').pruebaHasta === '2027-02-15T00:00:00.000Z', 'panel: guarda hasta cuándo va la prueba')
     ok((await admin('POST', '/papelera/borrar', { ids: [] })).status === 400, 'borrar ya: sin selección no hace nada')
   }
   { // v61.52.5 código de soporte

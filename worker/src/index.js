@@ -185,8 +185,13 @@ async function appRegister(env, req) {
   const b = await req.json().catch(() => ({}))
   const id = str(b.installId, 80), secret = str(b.secret, 200)
   if (!/^[\w-]{8,80}$/.test(id) || !/^[\w-]{20,200}$/.test(secret)) return err(400, 'Datos de registro inválidos.')
+  // v61.53.4: un taller que el dueño borró definitivamente no vuelve a aparecer solo en el panel.
+  const borrado = await env.DB.prepare('SELECT fecha FROM borrados WHERE install_id = ?').bind(id).first().catch(() => null)
+  if (borrado) return err(410, 'Este taller fue eliminado del panel de licencias.')
   const hash = await sha256Hex(secret)
   const t = await getTaller(env, id)
+  // v61.53.4: fin de la prueba (solo se usa para mostrarlo en el panel mientras no paga).
+  { const h = Date.parse(str(b.licenciaHasta, 40)); if (Number.isFinite(h) && (!t || !t.secret_hash || t.secret_hash === hash)) await env.DB.prepare('INSERT INTO taller_prueba (taller_id, hasta) VALUES (?, ?) ON CONFLICT(taller_id) DO UPDATE SET hasta = excluded.hasta, actualizado = excluded.actualizado').bind(id, new Date(h).toISOString()).run().catch(() => {}) }
   const info = [str(b.nombre, 120), str(b.telefono, 40), str(b.email, 120), str(b.version, 30)]
   if (!t) {
     await env.DB.prepare('INSERT INTO talleres (id, nombre, telefono, email, version, plan, secret_hash, estado, visto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -586,7 +591,7 @@ function tallerOut(t, P) {
     precio: t.precio, costoExtras: t.costo_extras || 0, extras, precioEfectivo: effectivePrice(t, P), caps: effectiveCaps(t, P),
     estado: t.estado, pagadoHasta: t.pagado_hasta, pagos: t.pagos_contados || 0, enlace: t.wompi_enlace_url, wompiMonto: t.wompi_monto || 0,
     wompiEstado: t.wompi_estado, alerta: t.alerta || '', notas: t.notas || '', creado: t.creado, visto: t.visto, revisado: t.revisado,
-    vinculado: !!t.secret_hash, papelera: t.papelera || null,
+    vinculado: !!t.secret_hash, papelera: t.papelera || null, pruebaHasta: t.prueba_hasta || null,
     opciones: (() => { try { return JSON.parse(t.opciones_data || '{}') } catch { return {} } })(), opcionesFecha: t.opciones_fecha || null,
   }
 }
@@ -604,7 +609,7 @@ async function ultimaVersionPublicada() {
 
 async function adminState(env) {
   const P = await plans(env)
-  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id ORDER BY t.creado DESC').all()
+  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, tp.hasta AS prueba_hasta FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
   return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ultimaVersion: await ultimaVersionPublicada(), ...(await adminEmpresas(env)) })
@@ -837,6 +842,13 @@ async function borrarTallerDeVerdad(env, id, nombre) {
   }
   for (const q of ['DELETE FROM sucursal_datos WHERE taller_id = ?', 'DELETE FROM solicitudes WHERE taller_id = ?', 'DELETE FROM taller_opciones WHERE taller_id = ?', 'DELETE FROM eventos WHERE taller_id = ?', 'DELETE FROM papelera WHERE taller_id = ?', 'DELETE FROM talleres WHERE id = ?'])
     await env.DB.prepare(q).bind(id).run()
+  await env.DB.prepare('INSERT INTO borrados (install_id) VALUES (?) ON CONFLICT(install_id) DO NOTHING').bind(id).run().catch(() => {})
+  // Aviso a la nube: si era un taller de la nube, revisa al momento y libera su dirección (la decisión la da el 410 de arriba).
+  try {
+    const nube = String(env.CLOUD_URL || 'https://app.gestionbiker.com').replace(/\/+$/, '')
+    const f = env.__fetch || fetch
+    await Promise.race([f(nube + '/api/licencia-aviso', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ iid: id }) }), new Promise(r => setTimeout(r, 4000))])
+  } catch {}
 }
 
 async function adminCancel(env, id) {
