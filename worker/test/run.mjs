@@ -444,5 +444,21 @@ ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cor
   ok(limit > 0 && limit <= 20, 'chat: tope de mensajes seguidos')
   ok((await admin('DELETE', '/chat/' + V.conv)).status === 200, 'chat: se puede borrar una conversación')
 }
+// v61.53.4 — Recibos: cada pago tiene su recibo con clave, se manda por correo (firmado) y la firma se guarda.
+{
+  const st = (await admin('GET', '/estado')).body
+  const pg = st.pagos[0]
+  ok(!!pg, 'recibos: hay pagos para probar')
+  const r = (await admin('GET', '/pagos/' + pg.id + '/recibo')).body
+  ok(/\/recibo\/\d+\?k=/.test(r.url) && r.mensaje.includes(r.url), 'recibos: el panel da el enlace y el mensaje de WhatsApp')
+  const pagina = await call('GET', new URL(r.url).pathname + new URL(r.url).search)
+  ok(pagina.status === 200 && String(pagina.body).includes('Recibo de pago'), 'recibos: el enlace abre el recibo')
+  ok((await call('GET', '/recibo/' + pg.id + '?k=falsa')).status === 404, 'recibos: sin la clave correcta no se abre')
+  ok((await admin('POST', '/firma', { nombre: 'Carlos Maravilla', firma: 'data:image/png;base64,iVBORw0KGgo=' })).status === 200, 'recibos: se guarda la firma')
+  ok((await admin('POST', '/firma', { firma: 'javascript:alert(1)' })).status === 400, 'recibos: la firma solo acepta imágenes')
+  const antes = W.calls.length
+  await admin('POST', '/pagos/' + pg.id + '/recibo', { email: 'taller@ejemplo.com' })
+  ok(W.calls.slice(antes).some(c => c.includes('/api/correo-servicio')), 'recibos: el correo se pide a la nube con pedido firmado')
+}
 console.log(fails ? `FALLARON ${fails}` : 'LICENCIAS OK')
 process.exit(fails ? 1 : 0)

@@ -12,6 +12,7 @@
 //   renueva la licencia. «Cancelar» desactiva el enlace y corta la licencia
 //   de inmediato (entra a los 7 días de aviso de la app).
 // ============================================================================
+import { adminFirma, paginaRecibo, enviarReciboCorreo, reciboUrl, mensajeRecibo } from './recibos.js'
 import { rutaVisitante, rutaTaller, rutaPanel } from './chat.js'
 import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, effectiveCaps, planFromEdition } from './plans.js'
 import { signLicense, sha256Hex, safeEqual, makeSession, checkSession } from './crypto.js'
@@ -50,6 +51,14 @@ async function plans(env) {
   try { saved = row ? JSON.parse(row.valor) : null } catch {}
   return normalizePlans(saved)
 }
+/** v61.53.4 — Al registrar un pago: el recibo se envía solo por correo si el taller tiene correo. Nunca frena el pago. */
+async function reciboAuto(env, res) {
+  const id = Number(res && res.meta && res.meta.last_row_id)
+  if (!id) return
+  const job = enviarReciboCorreo(env, id).catch(() => false)
+  if (env.__ctx && env.__ctx.waitUntil) env.__ctx.waitUntil(job); else await job
+}
+
 async function event(env, tallerId, tipo, detalle) {
   await env.DB.prepare('INSERT INTO eventos (taller_id, tipo, detalle) VALUES (?, ?, ?)').bind(tallerId || '', tipo, String(detalle || '').slice(0, 1000)).run()
 }
@@ -156,8 +165,9 @@ export async function refreshTaller(env, t) {
   }
   if (nuevos > 0) {
     for (let k = (t.pagos_contados || 0) + 1; k <= n; k++) {
-      await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+      const __pg1 = await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
         .bind(t.id, monto, 'wompi', `${s.id || ''}#${k}`, `Cobro mensual ${k} de la suscripción`).run()
+      await reciboAuto(env, __pg1) // v61.53.4: recibo por correo
     }
     if (t.estado === 'cancelado') {
       alerta = `Wompi hizo ${nuevos} cobro(s) DESPUÉS de cancelar (${now.slice(0, 10)}). Revise en Wompi y reembolse si corresponde. Se dio el tiempo pagado.`
@@ -320,8 +330,9 @@ async function procesarPagoUnico(env, row, tx) {
   if (ya || (marca && marca.meta && marca.meta.changes === 0)) return false
   const t = await getTaller(env, row.taller_id)
   if (!t) return false
-  await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+  const __pg2 = await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
     .bind(t.id, row.monto, 'wompi', 'unico:' + tx.id, row.tipo === 'primer' ? 'Primer mes (pago único)' : 'Mes pendiente (pago único)').run()
+  await reciboAuto(env, __pg2) // v61.53.4: recibo por correo
   const ahora = Date.now()
   let hasta
   if (row.tipo === 'primer') {
@@ -531,8 +542,9 @@ async function appSupportChange(env, t, req) {
     }
   }
   if (b.pago && Number(b.pago.monto) > 0) {
-    await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+    const __pg3 = await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
       .bind(t.id, Math.round(Number(b.pago.monto) * 100) / 100, 'manual', str(b.pago.referencia, 80), ('Soporte (en la app): ' + str(b.pago.nota, 250)).slice(0, 300)).run()
+    await reciboAuto(env, __pg3) // v61.53.4: recibo por correo
     notes.push(`pago $${Number(b.pago.monto).toFixed(2)}`)
   }
   if (b.opciones && typeof b.opciones === 'object') {
@@ -672,8 +684,9 @@ async function adminUpdateTaller(env, id, req) {
   }
   if (hasta !== t.pagado_hasta) { sets.push('pagado_hasta = ?'); vals.push(hasta) }
   if (b.pagoManual && Number(b.pagoManual.monto) > 0) {
-    await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
+    const __pg4 = await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
       .bind(id, Math.round(Number(b.pagoManual.monto) * 100) / 100, 'manual', str(b.pagoManual.referencia, 80), str(b.pagoManual.nota, 300)).run()
+    await reciboAuto(env, __pg4) // v61.53.4: recibo por correo
     notes.push(`pago manual $${Number(b.pagoManual.monto).toFixed(2)}`)
   }
   if (sets.length) await env.DB.prepare(`UPDATE talleres SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run()
@@ -953,6 +966,7 @@ async function route(req, env, ctx) {
       return json({ ok: true })
     }
     if (p === '/pago/listo' && M === 'GET') return paginaPagoListo(env, req)
+    { const mr = p.match(/^\/recibo\/(\d{1,9})$/); if (mr && M === 'GET') return paginaRecibo(env, req, mr[1]) }
     // Panel
     if (p === '/admin' && M === 'GET') return new Response(PANEL_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer' } })
     if (p === '/admin/api/login' && M === 'POST') return adminLogin(env, req)
@@ -962,6 +976,10 @@ async function route(req, env, ctx) {
       if (req.headers.get('x-panel') !== '1') return err(403, 'Petición no permitida.')
       if (p === '/admin/api/chat' || p.startsWith('/admin/api/chat/')) return rutaPanel(env, req, p, M, { json, err })
       if (p === '/admin/api/estado' && M === 'GET') return adminState(env)
+      if (p === '/admin/api/firma') return adminFirma(env, req, json, err)
+      { const mr = p.match(/^\/admin\/api\/pagos\/(\d{1,9})\/recibo$/)
+        if (mr && M === 'GET') { const pg = await env.DB.prepare('SELECT p.*, t.nombre AS taller, t.email, t.telefono, t.pagado_hasta FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id WHERE p.id = ?').bind(Number(mr[1])).first(); if (!pg) return err(404, 'No existe.'); return json({ url: await reciboUrl(env, pg.id), mensaje: await mensajeRecibo(env, pg), telefono: pg.telefono || '', email: pg.email || '' }) }
+        if (mr && M === 'POST') { const b = await req.json().catch(() => ({})); const ok = await enviarReciboCorreo(env, Number(mr[1]), String(b.email || '')); return ok ? json({ ok: true }) : err(502, 'No se pudo enviar el correo (revise el correo del taller o el correo de la plataforma en la nube).') } }
       if (p === '/admin/api/planes' && M === 'PUT') return adminPlans(env, req)
       if (p === '/admin/api/revisar' && M === 'POST') { const n = await refreshAll(env); return json({ ok: true, revisados: n }) }
       if (p.startsWith('/admin/api/empresas') || p.startsWith('/admin/api/solicitudes')) return adminEmpresaAction(env, p.slice('/admin/api'.length), M, req, { event, json, err })
