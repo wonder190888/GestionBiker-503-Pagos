@@ -51,6 +51,15 @@ async function plans(env) {
   try { saved = row ? JSON.parse(row.valor) : null } catch {}
   return normalizePlans(saved)
 }
+/** v61.53.4 — Número de transacción de Wompi del último aviso (cobro automático), para el recibo. Se usa una vez. */
+async function txPendiente(env, tallerId, ultimo) {
+  if (!ultimo) return ''
+  const r = await env.DB.prepare('SELECT valor FROM config WHERE clave = ?').bind('txpend:' + tallerId).first().catch(() => null)
+  if (!r) return ''
+  await env.DB.prepare('DELETE FROM config WHERE clave = ?').bind('txpend:' + tallerId).run().catch(() => {})
+  return /^[\w-]{1,60}$/.test(String(r.valor)) ? ' tx:' + r.valor : ''
+}
+
 /** v61.53.4 — Al registrar un pago: el recibo se envía solo por correo si el taller tiene correo. Nunca frena el pago. */
 async function reciboAuto(env, res) {
   const id = Number(res && res.meta && res.meta.last_row_id)
@@ -166,7 +175,7 @@ export async function refreshTaller(env, t) {
   if (nuevos > 0) {
     for (let k = (t.pagos_contados || 0) + 1; k <= n; k++) {
       const __pg1 = await env.DB.prepare('INSERT INTO pagos (taller_id, monto, fuente, referencia, nota) VALUES (?, ?, ?, ?, ?)')
-        .bind(t.id, monto, 'wompi', `${s.id || ''}#${k}`, `Cobro mensual ${k} de la suscripción`).run()
+        .bind(t.id, monto, 'wompi', `${s.id || ''}#${k}` + (await txPendiente(env, t.id, k === n)), `Cobro mensual ${k} de la suscripción`).run()
       await reciboAuto(env, __pg1) // v61.53.4: recibo por correo
     }
     if (t.estado === 'cancelado') {
@@ -968,6 +977,10 @@ async function route(req, env, ctx) {
       // v61.53.3: si el aviso es de un enlace de pago único (primer mes / mes pendiente), se confirma en Wompi y se aplica.
       let unico = null
       try { const d = JSON.parse(raw); const id = d && d.EnlacePago && d.EnlacePago.Id; if (id !== undefined && id !== null) unico = await env.DB.prepare('SELECT * FROM enlaces_unicos WHERE enlace_id = ?').bind(String(id)).first() } catch {}
+      // v61.53.4: aviso de un cobro automático → se guarda su número de transacción para ponerlo en el recibo.
+      if (!unico) { try { const d = JSON.parse(raw); const tx = d && (d.IdTransaccion || d.idTransaccion); const en = d && d.EnlacePago && d.EnlacePago.Id
+        if (tx && en !== undefined && en !== null) { const tt = await env.DB.prepare('SELECT id FROM talleres WHERE wompi_enlace_id = ?').bind(String(en)).first()
+          if (tt) await env.DB.prepare('INSERT INTO config (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').bind('txpend:' + tt.id, String(tx).slice(0, 60)).run() } } catch {} }
       const job = (unico ? approvedPayment(env, fx(env), unico.enlace_id).then(tx => procesarPagoUnico(env, unico, tx)).catch(e => event(env, unico.taller_id, 'error_wompi', String(e.message || e))) : Promise.resolve())
         .then(() => refreshAll(env)).catch(() => {})
       if (ctx && ctx.waitUntil) ctx.waitUntil(job); else await job

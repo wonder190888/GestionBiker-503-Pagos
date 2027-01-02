@@ -19,6 +19,16 @@ export async function reciboUrl(env, id) { return `${origenRecibos(env)}/recibo/
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const fecha = iso => { try { return new Date(iso).toLocaleDateString('es-SV', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/El_Salvador' }) } catch { return String(iso || '').slice(0, 10) } }
+/** v61.53.4 — La referencia de Wompi en palabras: número de transacción (pago único) o suscripción + número de cobro. */
+function refWompi(p) {
+  const r = String(p.referencia || '')
+  if (!r) return ''
+  if (p.fuente !== 'wompi') return r
+  if (r.startsWith('unico:')) return 'Transacción N.º ' + r.slice(6)
+  const m = r.match(/^(.*)#(\d+)(?: tx:([\w-]+))?$/)
+  if (m) return (m[3] ? 'Transacción N.º ' + m[3] + ' · ' : '') + 'cobro automático N.º ' + m[2] + (m[1] ? ' de la suscripción ' + m[1] : '')
+  return r
+}
 const money = n => '$' + (Math.round(Number(n || 0) * 100) / 100).toFixed(2)
 
 export async function getConfig(env, clave) {
@@ -71,7 +81,7 @@ td{padding:8px 0;border-bottom:1px solid #eee;font-size:15px}td:first-child{colo
 <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px"><div><h1>Recibo de pago</h1><div class="m">GestionBiker · licencia de uso</div></div><div style="text-align:right"><div class="m">Recibo N.º</div><b>${String(n).padStart(5, '0')}</b></div></div>
 <table><tr><td>Fecha</td><td>${esc(fecha(p.fecha))}</td></tr><tr><td>Recibí de</td><td><b>${esc(p.taller || p.taller_id)}</b></td></tr>
 <tr><td>Concepto</td><td>${esc(p.nota || 'Licencia mensual de GestionBiker')}</td></tr><tr><td>Forma de pago</td><td>${forma}</td></tr>
-${p.referencia ? `<tr><td>Referencia</td><td>${esc(p.referencia)}</td></tr>` : ''}${p.pagado_hasta ? `<tr><td>Licencia pagada hasta</td><td>${esc(fecha(p.pagado_hasta))}</td></tr>` : ''}
+${refWompi(p) ? `<tr><td>${p.fuente === 'wompi' ? 'Referencia de Wompi' : 'Referencia'}</td><td>${esc(refWompi(p))}</td></tr>` : ''}${p.pagado_hasta ? `<tr><td>Licencia pagada hasta</td><td>${esc(fecha(p.pagado_hasta))}</td></tr>` : ''}
 <tr><td>Monto</td><td class="t">${money(p.monto)}</td></tr></table>
 <div class="f">${firma ? `<img src="${firma}" alt="Firma">` : '<div style="height:60px"></div>'}<div class="l">${esc(nombre)}<br><span class="m">Recibí conforme</span></div></div>
 <div class="v">Recibo electrónico. Su autenticidad se comprueba abriendo este mismo enlace: solo el servicio de licencias de GestionBiker lo puede generar.</div>
