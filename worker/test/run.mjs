@@ -17,7 +17,7 @@ function d1(db) {
         bind(...a) { args = a.map(v => (v === undefined ? null : v)); return st },
         async first() { return db.prepare(sql).get(...args) ?? null },
         async all() { return { results: db.prepare(sql).all(...args) } },
-        async run() { const r = db.prepare(sql).run(...args); return { meta: { changes: r.changes } } },
+        async run() { const r = db.prepare(sql).run(...args); return { meta: { changes: r.changes, last_row_id: Number(r.lastInsertRowid) } } },
       }
       return st
     },
@@ -471,6 +471,28 @@ ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cor
   ok(sync.suscripcion && sync.suscripcion.pagos === 1, 'efectivo: cuenta como cobro 1')
   const sub = (await call('POST', '/v1/subscribe', {}, A)).body
   ok(sub.paso === 2, 'efectivo: al suscribirse va directo al cobro automático (no cobra otra vez el primer mes)')
+}
+// v61.53.4 — Acuerdo de servicio firmado en línea.
+{
+  const I = 'inst-efectivo-0001'
+  await admin('POST', '/firma', { dui: '01234567-8', correo: 'carlos@ejemplo.com', whatsapp: '50370000000' })
+  const a = (await admin('POST', '/talleres/' + I + '/acuerdo', { precio: 40, cambios: 2, atraso: 5, aviso: 15 })).body
+  ok(a.ok && /\/acuerdo\/\d+\?k=/.test(a.url), 'acuerdo: el panel crea el enlace para firmar')
+  const ruta = new URL(a.url).pathname + new URL(a.url).search
+  const pg = await call('GET', ruta)
+  ok(pg.status === 200 && String(pg.body).includes('Firmar el acuerdo') && String(pg.body).includes('$40.00'), 'acuerdo: el cliente ve el acuerdo con el precio y el formulario')
+  ok((await call('GET', new URL(a.url).pathname + '?k=mala')).status === 404, 'acuerdo: sin la clave no se abre')
+  ok((await call('POST', ruta, { negocio: 'Taller Efectivo', nombre: 'Juan Pérez López', dui: '123', direccion: 'Opico centro', firma: 'x' })).status === 400, 'acuerdo: revisa el DUI y la firma')
+  const firma = 'data:image/png;base64,' + 'A'.repeat(800)
+  const antes = W.calls.length
+  const f = await call('POST', ruta, { negocio: 'Taller Efectivo', nombre: 'Juan Pérez López', dui: '123456789', direccion: 'Opico centro', email: 'juan@ejemplo.com', firma })
+  ok(f.status === 200, 'acuerdo: el cliente firma')
+  ok(W.calls.slice(antes).filter(c => c.includes('/api/correo-servicio')).length === 2, 'acuerdo: copia por correo al cliente y al dueño')
+  ok((await call('POST', ruta, { negocio: 'X', nombre: 'Otro Nombre', dui: '123456789', direccion: 'Otra', firma })).status === 409, 'acuerdo: no se puede volver a firmar ni cambiar')
+  const vista = String((await call('GET', ruta)).body)
+  ok(vista.includes('Juan Pérez López') && vista.includes('12345678-9') && vista.includes('Enviar por WhatsApp'), 'acuerdo: la copia firmada muestra los datos, la firma y el botón de WhatsApp')
+  const lista = (await admin('GET', '/talleres/' + I + '/acuerdo')).body
+  ok(lista.acuerdos[0].estado === 'firmado', 'acuerdo: queda guardado como firmado en el panel')
 }
 console.log(fails ? `FALLARON ${fails}` : 'LICENCIAS OK')
 process.exit(fails ? 1 : 0)

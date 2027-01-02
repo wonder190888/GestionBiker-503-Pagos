@@ -41,7 +41,7 @@ async function setConfig(env, clave, valor) {
 
 /** GET/POST /admin/api/firma — la firma que va en los recibos (imagen PNG/JPG pequeña + nombre). */
 export async function adminFirma(env, req, json, err) {
-  if (req.method === 'GET') return json({ firma: await getConfig(env, 'firma'), nombre: await getConfig(env, 'firma_nombre') || 'Carlos Maravilla' })
+  if (req.method === 'GET') return json({ firma: await getConfig(env, 'firma'), nombre: await getConfig(env, 'firma_nombre') || 'Carlos Maravilla', dui: await getConfig(env, 'dueno_dui'), correo: await getConfig(env, 'dueno_correo'), whatsapp: await getConfig(env, 'dueno_whatsapp') })
   const b = await req.json().catch(() => ({}))
   if (b.firma !== undefined) {
     const f = String(b.firma || '')
@@ -50,6 +50,9 @@ export async function adminFirma(env, req, json, err) {
     await setConfig(env, 'firma', f)
   }
   if (b.nombre !== undefined) await setConfig(env, 'firma_nombre', String(b.nombre || '').slice(0, 80))
+  if (b.dui !== undefined) await setConfig(env, 'dueno_dui', String(b.dui || '').replace(/[^0-9-]/g, '').slice(0, 12))
+  if (b.correo !== undefined) await setConfig(env, 'dueno_correo', String(b.correo || '').trim().slice(0, 120))
+  if (b.whatsapp !== undefined) await setConfig(env, 'dueno_whatsapp', String(b.whatsapp || '').replace(/[^0-9]/g, '').slice(0, 15))
   return json({ ok: true })
 }
 

@@ -178,3 +178,17 @@ CREATE TABLE IF NOT EXISTS prueba_forzada (
   hasta TEXT NOT NULL,
   puesto TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+
+-- v61.53.4 — Acuerdos de servicio firmados en línea (el cliente llena sus datos y firma con el dedo).
+CREATE TABLE IF NOT EXISTS contratos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  taller_id TEXT NOT NULL,
+  creado TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  terminos TEXT NOT NULL DEFAULT '{}',
+  estado TEXT NOT NULL DEFAULT 'pendiente', -- pendiente | firmado | anulado
+  cliente TEXT NOT NULL DEFAULT '{}',
+  firma_cliente TEXT NOT NULL DEFAULT '',
+  firmado TEXT,
+  ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS contratos_taller ON contratos(taller_id);

@@ -12,6 +12,7 @@
 //   renueva la licencia. «Cancelar» desactiva el enlace y corta la licencia
 //   de inmediato (entra a los 7 días de aviso de la app).
 // ============================================================================
+import { adminAcuerdo, paginaAcuerdo, firmarAcuerdo } from './contratos.js'
 import { adminFirma, paginaRecibo, enviarReciboCorreo, reciboUrl, mensajeRecibo } from './recibos.js'
 import { rutaVisitante, rutaTaller, rutaPanel } from './chat.js'
 import { PLAN_KEYS, CAP_KEYS, normalizePlans, normalizeExtras, effectivePrice, effectiveCaps, planFromEdition } from './plans.js'
@@ -988,6 +989,7 @@ async function route(req, env, ctx) {
     }
     if (p === '/pago/listo' && M === 'GET') return paginaPagoListo(env, req)
     { const mr = p.match(/^\/recibo\/(\d{1,9})$/); if (mr && M === 'GET') return paginaRecibo(env, req, mr[1]) }
+    { const ma = p.match(/^\/acuerdo\/(\d{1,9})$/); if (ma && M === 'GET') return paginaAcuerdo(env, req, ma[1]); if (ma && M === 'POST') return firmarAcuerdo(env, req, ma[1]) }
     // Panel
     if (p === '/admin' && M === 'GET') return new Response(PANEL_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer' } })
     if (p === '/admin/api/login' && M === 'POST') return adminLogin(env, req)
@@ -998,6 +1000,7 @@ async function route(req, env, ctx) {
       if (p === '/admin/api/chat' || p.startsWith('/admin/api/chat/')) return rutaPanel(env, req, p, M, { json, err })
       if (p === '/admin/api/estado' && M === 'GET') return adminState(env)
       if (p === '/admin/api/firma') return adminFirma(env, req, json, err)
+      { const ma = p.match(/^\/admin\/api\/talleres\/([^/]+)\/acuerdo$/); if (ma) return adminAcuerdo(env, req, decodeURIComponent(ma[1]), json, err) }
       { const mr = p.match(/^\/admin\/api\/pagos\/(\d{1,9})\/recibo$/)
         if (mr && M === 'GET') { const pg = await env.DB.prepare('SELECT p.*, t.nombre AS taller, t.email, t.telefono, t.pagado_hasta FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id WHERE p.id = ?').bind(Number(mr[1])).first(); if (!pg) return err(404, 'No existe.'); return json({ url: await reciboUrl(env, pg.id), mensaje: await mensajeRecibo(env, pg), telefono: pg.telefono || '', email: pg.email || '' }) }
         if (mr && M === 'POST') { const b = await req.json().catch(() => ({})); const ok = await enviarReciboCorreo(env, Number(mr[1]), String(b.email || '')); return ok ? json({ ok: true }) : err(502, 'No se pudo enviar el correo (revise el correo del taller o el correo de la plataforma en la nube).') } }
