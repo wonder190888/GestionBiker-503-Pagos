@@ -460,5 +460,17 @@ ok(addMonths('2026-01-31T10:00:00.000Z', 1).startsWith('2026-02-28'), 'meses cor
   await admin('POST', '/pagos/' + pg.id + '/recibo', { email: 'taller@ejemplo.com' })
   ok(W.calls.slice(antes).some(c => c.includes('/api/correo-servicio')), 'recibos: el correo se pide a la nube con pedido firmado')
 }
+// v61.53.4 — Pago en efectivo registrado a mano: cuenta como cobro y al suscribirse NO se cobra otra vez el primer mes.
+{
+  const I = 'inst-efectivo-0001', S = 'e'.repeat(40), A = { authorization: `Bearer ${I}:${S}` }
+  await call('POST', '/v1/register', { installId: I, secret: S, nombre: 'Taller Efectivo', version: '61.53.3' })
+  await admin('PUT', '/talleres/' + I, { precio: 40 })
+  const r1 = await admin('PUT', '/talleres/' + I, { agregarMeses: 1, pagoManual: { monto: 40, nota: 'Efectivo' } })
+  ok(r1.status === 200, 'efectivo: se registra el pago a mano')
+  const sync = (await call('POST', '/v1/register', { installId: I, secret: S }, A)).body
+  ok(sync.suscripcion && sync.suscripcion.pagos === 1, 'efectivo: cuenta como cobro 1')
+  const sub = (await call('POST', '/v1/subscribe', {}, A)).body
+  ok(sub.paso === 2, 'efectivo: al suscribirse va directo al cobro automático (no cobra otra vez el primer mes)')
+}
 console.log(fails ? `FALLARON ${fails}` : 'LICENCIAS OK')
 process.exit(fails ? 1 : 0)

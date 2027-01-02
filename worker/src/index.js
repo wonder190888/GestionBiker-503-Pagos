@@ -68,8 +68,8 @@ const getTallerPanel = (env, id) => env.DB.prepare('SELECT t.*, o.data AS opcion
 const getBase = (env, id) => env.DB.prepare('SELECT * FROM cobro_base WHERE taller_id = ?').bind(id).first().catch(() => null)
 /** v61.53.4 — Pagos con enlace de una sola vez ya cobrados (primer mes y meses atrasados). */
 async function unicosPagados(env, id) {
-  const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM enlaces_unicos WHERE taller_id = ? AND pagado_ref IS NOT NULL').bind(id).first().catch(() => null)
-  return Number(r?.n || 0)
+  const r = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM enlaces_unicos WHERE taller_id = ?1 AND pagado_ref IS NOT NULL) + (SELECT COUNT(*) FROM pagos WHERE taller_id = ?1 AND fuente = 'manual') AS n").bind(id).first().catch(() => null)
+  return Number(r?.n || 0) // v61.53.4: también los pagos en efectivo registrados a mano
 }
 
 async function setBase(env, id, base, unicos) {
@@ -632,7 +632,7 @@ async function ultimaVersionPublicada() {
 
 async function adminState(env) {
   const P = await plans(env)
-  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, COALESCE(pf.hasta, tp.hasta) AS prueba_hasta, pf.hasta AS prueba_forzada, (SELECT COUNT(*) FROM enlaces_unicos eu WHERE eu.taller_id = t.id AND eu.pagado_ref IS NOT NULL) AS unicos_pagados FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id LEFT JOIN prueba_forzada pf ON pf.taller_id = t.id ORDER BY t.creado DESC').all()
+  const { results: ts } = await env.DB.prepare('SELECT t.*, o.data AS opciones_data, o.actualizado AS opciones_fecha, pp.borrado AS papelera, COALESCE(pf.hasta, tp.hasta) AS prueba_hasta, pf.hasta AS prueba_forzada, ((SELECT COUNT(*) FROM enlaces_unicos eu WHERE eu.taller_id = t.id AND eu.pagado_ref IS NOT NULL) + (SELECT COUNT(*) FROM pagos pm WHERE pm.taller_id = t.id AND pm.fuente = \'manual\')) AS unicos_pagados FROM talleres t LEFT JOIN taller_opciones o ON o.taller_id = t.id LEFT JOIN papelera pp ON pp.taller_id = t.id LEFT JOIN taller_prueba tp ON tp.taller_id = t.id LEFT JOIN prueba_forzada pf ON pf.taller_id = t.id ORDER BY t.creado DESC').all()
   const { results: ev } = await env.DB.prepare('SELECT e.*, t.nombre FROM eventos e LEFT JOIN talleres t ON t.id = e.taller_id ORDER BY e.id DESC LIMIT 80').all()
   const { results: pg } = await env.DB.prepare('SELECT p.*, t.nombre FROM pagos p LEFT JOIN talleres t ON t.id = p.taller_id ORDER BY p.id DESC LIMIT 200').all()
   return json({ planes: P, talleres: (ts || []).map(t => tallerOut(t, P)), eventos: ev || [], pagos: pg || [], wompi: wompiConfigured(env), ahora: nowIso(), ultimaVersion: await ultimaVersionPublicada(), ...(await adminEmpresas(env)) })
@@ -680,6 +680,14 @@ async function adminUpdateTaller(env, id, req) {
     if (!(n > 0 && n <= 36)) return err(400, 'Meses inválidos (1 a 36).')
     const base = hasta && Date.parse(hasta) > Date.now() ? hasta : nowIso()
     hasta = addMonths(base, n); notes.push(`+${n} mes(es) pagado(s)`)
+    // v61.53.4: los meses pagados a mano cuentan como meses ya pagados (igual que el primer mes con enlace).
+    // Así, si después se suscribe a Wompi, NO se le cobra otra vez el primer mes: va directo al cobro automático,
+    // y los cobros de Wompi se suman al final de lo ya pagado.
+    if (t.estado !== 'suscrito') {
+      const bb = await getBase(env, id)
+      if (bb && vigente(t)) await setBase(env, id, bb.base, (bb.unicos || 0) + n)
+      else await setBase(env, id, base, n)
+    }
     if (t.estado === 'nuevo' && b.estado === undefined && !sets.includes("estado = 'manual'")) { sets.push("estado = 'manual'") }
   }
   if (hasta !== t.pagado_hasta) { sets.push('pagado_hasta = ?'); vals.push(hasta) }
